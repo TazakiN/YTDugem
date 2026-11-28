@@ -51,6 +51,10 @@ const ACCENT: Color32 = Color32::from_rgb(178, 208, 158);
 const ERROR: Color32 = Color32::from_rgb(232, 120, 110);
 /// Width of a toast notification; its height follows the text.
 const TOAST_WIDTH: f32 = 340.0;
+/// An error whose text was shown this recently is not shown again; each repeat restarts it.
+const ERROR_REPEAT_QUIET: Duration = Duration::from_secs(60);
+/// At most this many errors stay on screen until clicked; more of them hide on their own.
+const MAX_STICKY_ERRORS: usize = 5;
 const TOP_BAR_HEIGHT: f32 = 64.0;
 /// The top bar's search field at its widest.
 const SEARCH_WIDTH: f32 = 560.0;
@@ -270,6 +274,8 @@ pub struct YTDugem {
     rx: Receiver<Event>,
     /// Short results (signed in, downloaded, errors) shown as toasts instead of page text.
     toasts: egui_notify::Toasts,
+    /// Errors shown recently, by text, and when each last occurred (see `toast_error`).
+    recent_errors: Vec<(String, Instant)>,
     importing: bool,
     downloads: Vec<DownloadItem>,
     expanded: bool,
@@ -592,6 +598,7 @@ impl YTDugem {
             toasts: egui_notify::Toasts::new()
                 .with_anchor(egui_notify::Anchor::TopRight)
                 .with_margin(Vec2::new(16.0, TOP_BAR_HEIGHT + 14.0)),
+            recent_errors: vec![],
             importing: false,
             downloads: vec![],
             expanded: false,
@@ -1777,7 +1784,12 @@ impl YTDugem {
                 if pending && self.playlist_dialog.is_some() {
                     self.playlist_error = e.clone();
                 }
-                self.toast_error(e);
+                if e == services::SIGN_IN_EXPIRED {
+                    // The account menu already offers signing in again; don't outlive that.
+                    self.toast_warning(e);
+                } else {
+                    self.toast_error(e);
+                }
                 return;
             }
         };
@@ -3815,9 +3827,30 @@ impl YTDugem {
     fn toast_warning(&mut self, text: impl Into<egui::WidgetText>) {
         self.toasts.warning(text).width(TOAST_WIDTH);
     }
-    /// Errors stay until clicked away, so none is missed while looking elsewhere.
-    fn toast_error(&mut self, text: impl Into<egui::WidgetText>) {
-        self.toasts.error(text).width(TOAST_WIDTH).duration(None);
+    /// Whether an error toast is due for `text` at `now`, and whether it stays until clicked.
+    /// A text already shown within `ERROR_REPEAT_QUIET` is skipped (and its quiet time
+    /// restarts), so a failure that repeats every song or every frame shows once.
+    fn error_toast_due(&mut self, text: &str, now: Instant) -> Option<bool> {
+        self.recent_errors
+            .retain(|(_, at)| now.saturating_duration_since(*at) < ERROR_REPEAT_QUIET);
+        if let Some((_, at)) = self.recent_errors.iter_mut().find(|(t, _)| t == text) {
+            *at = now;
+            return None;
+        }
+        self.recent_errors.push((text.to_owned(), now));
+        Some(self.recent_errors.len() <= MAX_STICKY_ERRORS)
+    }
+    /// Errors stay until clicked away, so none is missed while looking elsewhere; a repeat of
+    /// one still showing is dropped, and past `MAX_STICKY_ERRORS` they hide on their own.
+    fn toast_error(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        let Some(sticky) = self.error_toast_due(&text, Instant::now()) else {
+            return;
+        };
+        let toast = self.toasts.error(text).width(TOAST_WIDTH);
+        if sticky {
+            toast.duration(None);
+        }
     }
     /// The account's picture in the top bar, which opens a menu of the account, its channels,
     /// the settings and the sign-in (Meiro `accountButton`).
@@ -7811,6 +7844,42 @@ mod stale_result_tests {
 
     fn bulk(id: u64, played: u64, action: PlaylistBulk) -> Event {
         Event::BulkTracks(id, played, action, "x".into(), Ok(vec![Track::default()]))
+    }
+
+    #[test]
+    fn a_repeating_save_error_toasts_once() {
+        let mut app = app();
+        for _ in 0..3 {
+            deliver(&mut app, Event::LibrarySaveFailed("disk full".into()));
+        }
+        assert_eq!(app.recent_errors.len(), 1);
+        // `show` never runs here, so `len` counts every toast added.
+        assert_eq!(app.toasts.len(), 1);
+    }
+
+    #[test]
+    fn a_repeat_after_the_quiet_time_toasts_again() {
+        let mut app = app();
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(10);
+        assert_eq!(app.error_toast_due("x", t0), Some(true));
+        assert_eq!(app.error_toast_due("x", later), None);
+        // The quiet time restarted at +10 s, so this is past it.
+        assert_eq!(
+            app.error_toast_due("x", later + ERROR_REPEAT_QUIET),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn only_the_first_errors_toast_sticky() {
+        let mut app = app();
+        let now = Instant::now();
+        let due: Vec<_> = (0..7)
+            .map(|i| app.error_toast_due(&format!("error {i}"), now))
+            .collect();
+        assert_eq!(due[..MAX_STICKY_ERRORS], [Some(true); MAX_STICKY_ERRORS]);
+        assert_eq!(due[MAX_STICKY_ERRORS..], [Some(false), Some(false)]);
     }
 
     #[test]

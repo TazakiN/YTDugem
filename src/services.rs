@@ -1171,6 +1171,10 @@ fn edit_status(v: &Value) -> Result<()> {
     }
 }
 
+/// The error a playlist edit returns once YouTube refused the saved sign-in.
+pub const SIGN_IN_EXPIRED: &str =
+    "Your YouTube sign-in has expired; sign in again to edit playlists";
+
 /// A request that only makes sense signed in: never retried anonymously.
 fn account_call(endpoint: &str, body: Value) -> Result<Value> {
     let session = crate::auth::snapshot()
@@ -1178,7 +1182,7 @@ fn account_call(endpoint: &str, body: Value) -> Result<Value> {
     let (status, response) = send_innertube(endpoint, &body, Some(&session))?;
     if status == reqwest::StatusCode::UNAUTHORIZED {
         SIGN_IN_REJECTED.store(true, std::sync::atomic::Ordering::SeqCst);
-        bail!("Your YouTube sign-in has expired; sign in again to edit playlists");
+        bail!("{SIGN_IN_EXPIRED}");
     }
     if !status.is_success() || response.get("error").is_some() {
         let detail = response
