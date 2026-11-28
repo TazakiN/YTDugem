@@ -438,11 +438,16 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
-        let target = to.join(entry.file_name());
+        let name = entry.file_name();
+        // Plaintext sign-in leftovers are never copied, even one created after the sweep.
+        if name == "library.lock" || crate::auth::is_sign_in_leftover(&name.to_string_lossy()) {
+            continue;
+        }
+        let target = to.join(&name);
         let kind = entry.file_type()?;
         if kind.is_dir() {
             copy_dir(&entry.path(), &target)?;
-        } else if kind.is_file() && entry.file_name() != "library.lock" {
+        } else if kind.is_file() {
             std::fs::copy(entry.path(), target)?;
         }
     }

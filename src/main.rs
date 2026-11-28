@@ -113,6 +113,7 @@ fn lock_instance(after_update: bool) -> anyhow::Result<std::fs::File> {
     if let Some(legacy) = store::legacy_data_path() {
         let _legacy_lock = lock_retrying(&legacy, after_update)?;
         if let (Some(from), Some(to)) = (legacy.parent(), path.parent()) {
+            auth::sweep_leftovers_in(from);
             store::migrate_data(from, to)?;
         }
     }
