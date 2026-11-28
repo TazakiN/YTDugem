@@ -259,6 +259,24 @@ fn tabs_and_library_entries_navigate() {
 }
 
 #[test]
+fn ctrl_comma_opens_settings_and_slash_focuses_its_search() {
+    let mut h = harness(app(), 1440.0, 900.0);
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Comma);
+    h.run_steps(2);
+    assert_eq!(h.state().page, Page::Settings);
+    h.key_press(egui::Key::Slash);
+    h.event(egui::Event::Text("/".into()));
+    h.run_steps(2);
+    assert!(h.ctx.memory(|m| m.has_focus(settings_search_id())));
+    assert_eq!(h.state().settings_query, "", "the `/` must not be typed");
+    // Once focused, `/` is ordinary text.
+    h.key_press(egui::Key::Slash);
+    h.event(egui::Event::Text("a/".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().settings_query, "a/");
+}
+
+#[test]
 fn recents_take_one_column_per_320_points_up_to_three() {
     assert_eq!(recent_columns(200.0), 1);
     assert_eq!(recent_columns(639.0), 1);

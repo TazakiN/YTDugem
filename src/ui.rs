@@ -403,6 +403,8 @@ pub struct YTDugem {
     translating: bool,
     translation_request: u64,
     settings_query: String,
+    /// `/` just focused the settings search; drop the `/` text that the same keystroke types.
+    eat_slash: bool,
     playlist_files: playlist_files::PlaylistFiles,
     updates: updater::Updates,
     stats: stats_page::Stats,
@@ -687,6 +689,7 @@ impl YTDugem {
             translating: false,
             translation_request: 0,
             settings_query: String::new(),
+            eat_slash: false,
             playlist_files: Default::default(),
             updates: Default::default(),
             stats,
@@ -2774,6 +2777,7 @@ impl YTDugem {
                             muted_hint(
                                 ui,
                                 egui::TextEdit::singleline(&mut self.settings_query)
+                                    .id(settings_search_id())
                                     .hint_text(RichText::new("Search settings").color(MUTED))
                                     .frame(bare_text_frame())
                                     .desired_width(220.0),
@@ -6175,15 +6179,46 @@ impl YTDugem {
         // While the palette is open it owns Escape (its modal closes on it), and so does the
         // focused search box (it closes its list, then leaves the box).
         let escape_taken = self.palette_open || ctx.memory(|m| m.has_focus(search_box::input_id()));
-        let (search, local, quit, escape, palette) = ctx.input_mut(|i| {
+        let (search, local, quit, escape, palette, settings) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::F),
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::L),
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::Q),
                 !escape_taken && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::K),
+                i.consume_key(egui::Modifiers::CTRL, egui::Key::Comma),
             )
         });
+        if settings {
+            self.expanded = false;
+            self.navigate(Page::Settings);
+        }
+        // `/` jumps to the settings search, unless another field is being typed in.
+        if self.page == Page::Settings
+            && !self.expanded
+            && !typing
+            && !self.palette_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash))
+        {
+            self.eat_slash = true;
+            ctx.memory_mut(|m| m.request_focus(settings_search_id()));
+        }
+        // The keystroke's text can come in this frame or a later one; the first text after it
+        // is dropped if it is that `/`.
+        if self.eat_slash {
+            ctx.input_mut(|i| {
+                let text = i
+                    .events
+                    .iter()
+                    .position(|e| matches!(e, egui::Event::Text(_)));
+                if let Some(at) = text {
+                    if matches!(&i.events[at], egui::Event::Text(t) if t == "/") {
+                        i.events.remove(at);
+                    }
+                    self.eat_slash = false;
+                }
+            });
+        }
         if palette {
             self.toggle_palette();
         }
@@ -7029,6 +7064,11 @@ const TEXT_MARGIN: egui::Margin = egui::Margin::symmetric(10, 2);
 /// Adds a text field whose hint text is muted. egui 0.37 colours every hint from the style (an
 /// explicit colour on the hint is overridden), and the style makes it white, as 0.31 did for
 /// hints that carried no colour of their own.
+/// The Settings page's search field, focused by `/`.
+fn settings_search_id() -> egui::Id {
+    egui::Id::unique("settings_search")
+}
+
 fn muted_hint(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
     ui.scope(|ui| {
         ui.visuals_mut().weak_text_color = Some(MUTED);
