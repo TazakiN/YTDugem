@@ -415,19 +415,19 @@ impl YTDugem {
 
     fn sheet_artwork(&self, ui: &mut egui::Ui, art: Rect) {
         let radius = 10.0;
-        if self.cover.is_some() {
-            ui.painter().add(
-                egui::Shadow {
-                    offset: [0, 12],
-                    blur: 40,
-                    spread: 0,
-                    color: Color32::from_black_alpha(140),
-                }
-                .as_shape(art, radius),
-            );
-        }
         match (&self.cover, &self.current) {
             (Some(tex), _) => {
+                // A video's 16:9 frame keeps its shape inside the square sleeve.
+                let art = fit_rect(tex.size_vec2(), art);
+                ui.painter().add(
+                    egui::Shadow {
+                        offset: [0, 12],
+                        blur: 40,
+                        spread: 0,
+                        color: Color32::from_black_alpha(140),
+                    }
+                    .as_shape(art, radius),
+                );
                 egui::Image::new(tex)
                     .fit_to_exact_size(art.size())
                     .corner_radius(radius)
@@ -1090,9 +1090,30 @@ pub(super) fn circle_glyph(
     response
 }
 
+/// The largest rect with `image`'s aspect that fits in `target`, centred.
+fn fit_rect(image: Vec2, target: Rect) -> Rect {
+    let scale = (target.width() / image.x).min(target.height() / image.y);
+    if !scale.is_finite() || scale <= 0.0 {
+        return target;
+    }
+    Rect::from_center_size(target.center(), image * scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artwork_fits_the_sleeve_without_stretching() {
+        let sleeve = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::splat(600.0));
+        let wide = fit_rect(Vec2::new(1280.0, 720.0), sleeve);
+        assert_eq!(wide.size(), Vec2::new(600.0, 337.5));
+        assert_eq!(wide.center(), sleeve.center());
+        let tall = fit_rect(Vec2::new(500.0, 1000.0), sleeve);
+        assert_eq!(tall.size(), Vec2::new(300.0, 600.0));
+        assert_eq!(fit_rect(Vec2::splat(1200.0), sleeve), sleeve);
+        assert_eq!(fit_rect(Vec2::ZERO, sleeve), sleeve);
+    }
 
     #[test]
     fn a_song_keeps_its_phrase() {
