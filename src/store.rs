@@ -647,6 +647,66 @@ mod tests {
     }
 
     #[test]
+    fn migrate_data_skips_sign_in_leftovers() {
+        let root =
+            std::env::temp_dir().join(format!("ytdugem-migrate-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("BitChord").join("data");
+        let to = root.join("YTDugem").join("data");
+        let auth = from.join("auth");
+        std::fs::create_dir_all(auth.join("signin-abc").join("Default")).unwrap();
+        std::fs::write(auth.join("session.json"), b"sealed").unwrap();
+        std::fs::write(auth.join("cookies-1.txt"), b"plaintext").unwrap();
+        std::fs::write(auth.join("signin-abc").join("Default").join("x"), b"").unwrap();
+
+        assert!(migrate_data(&from, &to).unwrap());
+        let mut copied: Vec<_> = std::fs::read_dir(to.join("auth"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        copied.sort();
+        assert_eq!(copied, ["session.json"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_data_copies_linked_files() {
+        let root =
+            std::env::temp_dir().join(format!("ytdugem-migrate-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("BitChord").join("data");
+        let to = root.join("YTDugem").join("data");
+        std::fs::create_dir_all(&from).unwrap();
+        let elsewhere = root.join("library-elsewhere.json");
+        std::fs::write(&elsewhere, b"{\"linked\":true}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, from.join("library.json")).unwrap();
+
+        assert!(migrate_data(&from, &to).unwrap());
+        assert_eq!(
+            std::fs::read(to.join("library.json")).unwrap(),
+            b"{\"linked\":true}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_data_reports_a_dangling_link() {
+        let root =
+            std::env::temp_dir().join(format!("ytdugem-migrate-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("BitChord").join("data");
+        let to = root.join("YTDugem").join("data");
+        std::fs::create_dir_all(&from).unwrap();
+        std::os::unix::fs::symlink(root.join("missing.json"), from.join("library.json")).unwrap();
+
+        assert!(migrate_data(&from, &to).is_err());
+        assert!(!to.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn libraries_saved_with_the_old_player_bar_setting_still_load() {
         for value in [r#""top_bar""#, r#""floating""#, "42"] {
             let lib: Library =
