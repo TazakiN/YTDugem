@@ -449,6 +449,16 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
             copy_dir(&entry.path(), &target)?;
         } else if kind.is_file() {
             std::fs::copy(entry.path(), target)?;
+        } else {
+            // A symlink or junction: copy a linked file through its link, never skip silently.
+            // Linked folders are refused, since following them could loop.
+            let path = entry.path();
+            let linked = std::fs::metadata(&path)
+                .with_context(|| format!("{} is a broken link", path.display()))?;
+            if linked.is_dir() {
+                anyhow::bail!("{} is a linked folder; copy it by hand", path.display());
+            }
+            std::fs::copy(&path, target)?;
         }
     }
     Ok(())
