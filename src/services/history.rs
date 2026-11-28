@@ -62,9 +62,11 @@ impl Reports {
     }
 }
 
-/// The play being reported: its `play_request` and video id, and the line to its worker.
+/// The play being reported: its `play_request` and video id, the line to its worker, and the
+/// sign-in it was opened under; a sign-out or switch ends it without another ping.
 struct Play {
     key: (u64, String),
+    generation: u64,
     positions: Sender<u64>,
     done: Receiver<()>,
 }
@@ -80,8 +82,8 @@ impl Reporter {
     /// whether it is playing, and `position` its playhead in seconds. A play is registered once
     /// it is first audible; a different play, or none, closes the previous one.
     pub fn step(&mut self, now: Option<(u64, &str)>, audible: bool, position: f64) {
-        let same =
-            matches!((&self.play, now), (Some(p), Some((r, id))) if p.key.0 == r && p.key.1 == id);
+        let same = matches!((&self.play, now), (Some(p), Some((r, id)))
+            if p.key.0 == r && p.key.1 == id && still_current(p.generation));
         if !same {
             self.play = None;
         }
@@ -96,6 +98,8 @@ impl Reporter {
         if !audible || !valid_video_id(video_id) {
             return;
         }
+        // Read before the session, so a sign-in change in between ends the play, not misses it.
+        let generation = crate::auth::generation();
         let Some(session) = crate::auth::snapshot() else {
             return;
         };
@@ -103,12 +107,13 @@ impl Reporter {
         let (finished, done) = mpsc::channel();
         let id = video_id.to_owned();
         std::thread::spawn(move || {
-            report(&id, &session, rx);
+            report(&id, &session, generation, rx);
             let _ = finished.send(());
         });
         let _ = positions.send(position);
         self.play = Some(Play {
             key: (request, video_id.to_owned()),
+            generation,
             positions,
             done,
         });
@@ -123,8 +128,19 @@ impl Reporter {
     }
 }
 
-/// One play from start to end: open it, then report the positions sent until the GUI hangs up.
-fn report(video_id: &str, session: &crate::auth::Session, positions: Receiver<u64>) {
+/// Whether the sign-in a play was opened under is still the current one.
+fn still_current(generation: u64) -> bool {
+    crate::auth::generation() == generation
+}
+
+/// One play from start to end: open it, then report the positions sent until the GUI hangs up
+/// or the sign-in it was opened under (`generation`) ends.
+fn report(
+    video_id: &str,
+    session: &crate::auth::Session,
+    generation: u64,
+    positions: Receiver<u64>,
+) {
     let mut tracking = None;
     for attempt in 1..=OPEN_ATTEMPTS {
         match open(video_id, session) {
@@ -143,6 +159,10 @@ fn report(video_id: &str, session: &crate::auth::Session, positions: Receiver<u6
     let Some(tracking) = tracking else {
         return;
     };
+    let current = || still_current(generation);
+    if !current() {
+        return;
+    }
     let cpn = new_cpn();
     if let Err(e) = ping(session, &tracking.playback, &cpn, None) {
         eprintln!("YTDugem: history: playback ping for {video_id} failed: {e:#}");
@@ -153,8 +173,14 @@ fn report(video_id: &str, session: &crate::auth::Session, positions: Receiver<u6
     for position in positions {
         last = position;
         for due in reports.advance(&tracking, position) {
+            if !current() {
+                return;
+            }
             send(session, &tracking, &cpn, due, video_id);
         }
+    }
+    if !current() {
+        return;
     }
     let last = Ping::Watchtime {
         seconds: last,
@@ -219,7 +245,7 @@ fn parse_tracking(response: &Value) -> Option<Tracking> {
         block
             .pointer(&format!("/{key}/baseUrl"))
             .and_then(Value::as_str)
-            .filter(|u| u.starts_with("https://"))
+            .filter(|u| is_youtube_url(u))
             .map(str::to_owned)
     };
     let atr_after = block
@@ -231,6 +257,15 @@ fn parse_tracking(response: &Value) -> Option<Tracking> {
         watchtime: url("videostatsWatchtimeUrl"),
         atr: url("atrUrl"),
         atr_after,
+    })
+}
+
+/// Whether `url` may receive the account's cookies: HTTPS on youtube.com or a subdomain.
+fn is_youtube_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str()
+                .is_some_and(|h| h == "youtube.com" || h.ends_with(".youtube.com"))
     })
 }
 
@@ -380,6 +415,30 @@ mod tests {
         );
         let no_playback = json!({"playbackTracking": {"atrUrl": {"baseUrl": "https://x"}}});
         assert_eq!(parse_tracking(&no_playback), None);
+    }
+
+    #[test]
+    fn stats_urls_on_other_hosts_are_ignored() {
+        let elsewhere = json!({"playbackTracking": {
+            "videostatsPlaybackUrl": {"baseUrl": "https://example.com/api/stats/playback"},
+        }});
+        assert_eq!(parse_tracking(&elsewhere), None);
+        let lookalike = json!({"playbackTracking": {
+            "videostatsPlaybackUrl": {"baseUrl": "https://s.youtube.com/api/stats/playback?docid=x"},
+            "videostatsWatchtimeUrl": {"baseUrl": "https://s.youtube.com.evil.test/api/stats/watchtime"},
+        }});
+        let t = parse_tracking(&lookalike).expect("the playback URL is on YouTube");
+        assert_eq!(t.watchtime, None);
+        assert!(is_youtube_url("https://music.youtube.com/x"));
+        assert!(!is_youtube_url("http://s.youtube.com/x"));
+        assert!(!is_youtube_url("https://notyoutube.com/x"));
+    }
+
+    #[test]
+    fn a_play_is_current_only_under_the_sign_in_it_was_opened_under() {
+        let now = crate::auth::generation();
+        assert!(still_current(now));
+        assert!(!still_current(now + 1));
     }
 
     #[test]
