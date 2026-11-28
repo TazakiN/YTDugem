@@ -1543,20 +1543,35 @@ fn sweep_plaintext(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if !is_sign_in_leftover(&name) {
+            continue;
+        }
         let path = entry.path();
-        if name.starts_with("cookies-") && name.ends_with(".txt") {
+        if name.starts_with("cookies-") {
             let _ = fs::remove_file(&path);
-        } else if name.starts_with("import-") || name.starts_with("signin-") {
+        } else {
             let _ = fs::remove_dir_all(&path);
         }
     }
 }
 
+/// The names [`sweep_plaintext`] deletes; copying the BitChord data folder skips them too.
+pub fn is_sign_in_leftover(name: &str) -> bool {
+    (name.starts_with("cookies-") && name.ends_with(".txt"))
+        || name.starts_with("import-")
+        || name.starts_with("signin-")
+}
+
 /// At startup, with the single-instance lock held: nothing else can be using these files.
 pub fn sweep_leftovers() {
     if let Some(dir) = crate::store::data_path().parent() {
-        sweep_plaintext(&dir.join("auth"));
+        sweep_leftovers_in(dir);
     }
+}
+
+/// Sweeps the `auth` folder of `data_dir`; the caller holds that data folder's lock.
+pub fn sweep_leftovers_in(data_dir: &Path) {
+    sweep_plaintext(&data_dir.join("auth"));
 }
 
 pub struct CookieFile {

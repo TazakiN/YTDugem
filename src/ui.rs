@@ -414,6 +414,16 @@ pub struct YTDugem {
 const SCREENSHOT_FRAMES: u32 = 120;
 
 impl YTDugem {
+    /// A start-up problem found before the window opened stays until closed, like `with_parts`.
+    pub fn with_startup_warning(mut self, warning: Option<String>) -> Self {
+        if let Some(warning) = warning {
+            self.toasts
+                .warning(warning)
+                .width(TOAST_WIDTH)
+                .duration(None);
+        }
+        self
+    }
     pub fn with_screenshot(mut self, path: Option<PathBuf>) -> Self {
         self.screenshot = path;
         self

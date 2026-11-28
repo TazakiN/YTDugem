@@ -438,12 +438,27 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
-        let target = to.join(entry.file_name());
+        let name = entry.file_name();
+        // Plaintext sign-in leftovers are never copied, even one created after the sweep.
+        if name == "library.lock" || crate::auth::is_sign_in_leftover(&name.to_string_lossy()) {
+            continue;
+        }
+        let target = to.join(&name);
         let kind = entry.file_type()?;
         if kind.is_dir() {
             copy_dir(&entry.path(), &target)?;
-        } else if kind.is_file() && entry.file_name() != "library.lock" {
+        } else if kind.is_file() {
             std::fs::copy(entry.path(), target)?;
+        } else {
+            // A symlink or junction: copy a linked file through its link, never skip silently.
+            // Linked folders are refused, since following them could loop.
+            let path = entry.path();
+            let linked = std::fs::metadata(&path)
+                .with_context(|| format!("{} is a broken link", path.display()))?;
+            if linked.is_dir() {
+                anyhow::bail!("{} is a linked folder; copy it by hand", path.display());
+            }
+            std::fs::copy(&path, target)?;
         }
     }
     Ok(())
@@ -628,6 +643,66 @@ mod tests {
         std::fs::write(from.join("library.json"), b"old").unwrap();
         assert!(!migrate_data(&from, &to).unwrap());
         assert_eq!(std::fs::read(to.join("library.json")).unwrap(), b"{}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migrate_data_skips_sign_in_leftovers() {
+        let root =
+            std::env::temp_dir().join(format!("ytdugem-migrate-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("BitChord").join("data");
+        let to = root.join("YTDugem").join("data");
+        let auth = from.join("auth");
+        std::fs::create_dir_all(auth.join("signin-abc").join("Default")).unwrap();
+        std::fs::write(auth.join("session.json"), b"sealed").unwrap();
+        std::fs::write(auth.join("cookies-1.txt"), b"plaintext").unwrap();
+        std::fs::write(auth.join("signin-abc").join("Default").join("x"), b"").unwrap();
+
+        assert!(migrate_data(&from, &to).unwrap());
+        let mut copied: Vec<_> = std::fs::read_dir(to.join("auth"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        copied.sort();
+        assert_eq!(copied, ["session.json"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_data_copies_linked_files() {
+        let root =
+            std::env::temp_dir().join(format!("ytdugem-migrate-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("BitChord").join("data");
+        let to = root.join("YTDugem").join("data");
+        std::fs::create_dir_all(&from).unwrap();
+        let elsewhere = root.join("library-elsewhere.json");
+        std::fs::write(&elsewhere, b"{\"linked\":true}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, from.join("library.json")).unwrap();
+
+        assert!(migrate_data(&from, &to).unwrap());
+        assert_eq!(
+            std::fs::read(to.join("library.json")).unwrap(),
+            b"{\"linked\":true}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_data_reports_a_dangling_link() {
+        let root =
+            std::env::temp_dir().join(format!("ytdugem-migrate-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("BitChord").join("data");
+        let to = root.join("YTDugem").join("data");
+        std::fs::create_dir_all(&from).unwrap();
+        std::os::unix::fs::symlink(root.join("missing.json"), from.join("library.json")).unwrap();
+
+        assert!(migrate_data(&from, &to).is_err());
+        assert!(!to.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

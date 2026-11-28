@@ -61,8 +61,10 @@ fn main() -> eframe::Result {
         );
     }
     let after_update = args.iter().any(|s| s == update::AFTER_UPDATE);
-    let _instance =
-        lock_instance(after_update).map_err(|e| eframe::Error::AppCreation(e.into()))?;
+    let (_instance, startup_warning) = lock_instance(after_update).map_err(|e| {
+        show_fatal(&format!("{e:#}"));
+        eframe::Error::AppCreation(e.into())
+    })?;
     update::cleanup();
     auth::sweep_leftovers();
     let icon = image::load_from_memory(include_bytes!("../assets/icon.png"))
@@ -100,7 +102,8 @@ fn main() -> eframe::Result {
                     .with_screenshot(screenshot)
                     .with_player_open(play, open_player)
                     .with_artist_open(open_artist)
-                    .with_updated(after_update),
+                    .with_updated(after_update)
+                    .with_startup_warning(startup_warning),
             ))
         }),
     )
@@ -108,16 +111,52 @@ fn main() -> eframe::Result {
 
 /// One app per library. Restarted by an update, the old app may still be closing: wait for it.
 /// The first run after the rename copies the BitChord data folder, under that folder's lock.
-fn lock_instance(after_update: bool) -> anyhow::Result<std::fs::File> {
+/// If the copy fails, this session runs from the BitChord folder, still under its lock, and the
+/// returned warning says why; the copy is tried again at the next start.
+fn lock_instance(after_update: bool) -> anyhow::Result<(std::fs::File, Option<String>)> {
+    use anyhow::Context as _;
     let path = store::data_path();
     if let Some(legacy) = store::legacy_data_path() {
-        let _legacy_lock = lock_retrying(&legacy, after_update)?;
+        let legacy_lock = lock_retrying(&legacy, after_update).context(
+            "An older BitChord or YTDugem version is still running; close it first, then start YTDugem again",
+        )?;
         if let (Some(from), Some(to)) = (legacy.parent(), path.parent()) {
-            store::migrate_data(from, to)?;
+            auth::sweep_leftovers_in(from);
+            if let Err(e) = store::migrate_data(from, to) {
+                // Sound: main is still single-threaded here, and data_path() honours this
+                // variable everywhere. Locking `path` would create the new folder and end the
+                // migration for good, so the legacy lock stays the instance lock.
+                std::env::set_var("BITCHORD_DATA_DIR", from);
+                let warning = format!(
+                    "Your BitChord data could not be copied to YTDugem's folder ({e:#}). This session uses the old folder; the copy is tried again next time."
+                );
+                return Ok((legacy_lock, Some(warning)));
+            }
         }
     }
-    lock_retrying(&path, after_update)
+    Ok((lock_retrying(&path, after_update)?, None))
 }
+
+/// The window app has no console on Windows: show why it cannot start.
+#[cfg(windows)]
+fn show_fatal(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide(text), wide("YTDugem"));
+    // SAFETY: both strings are NUL-terminated and outlive the call; there is no owner window.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+/// Elsewhere the error already reaches stderr.
+#[cfg(not(windows))]
+fn show_fatal(_text: &str) {}
 
 fn lock_retrying(path: &std::path::Path, after_update: bool) -> anyhow::Result<std::fs::File> {
     let mut tries = if after_update { 50 } else { 1 };
