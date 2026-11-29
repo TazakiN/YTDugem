@@ -6366,6 +6366,15 @@ impl eframe::App for YTDugem {
     }
 }
 
+/// Whether `key` with `modifiers` went down this frame as a fresh press, not an OS key repeat.
+/// Holding Alt+Right must skip one track, not one per repeat.
+fn pressed_once(i: &egui::InputState, modifiers: egui::Modifiers, key: egui::Key) -> bool {
+    i.events.iter().any(|e| {
+        matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers: m, .. }
+            if *k == key && m.matches_logically(modifiers))
+    })
+}
+
 impl YTDugem {
     /// One frame of the window; `eframe::App::ui` without the frame, so tests can drive it.
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -6374,6 +6383,8 @@ impl YTDugem {
             gpu.free_retired();
         }
         let typing = ctx.egui_wants_keyboard_input();
+        // Shortcuts that act on the page or playback stay out of text fields and dialogs.
+        let blocked = typing || self.dialog_open();
         // A dialog, the palette, an open menu or the focused search box handles Escape itself;
         // the shell only takes it when none of them is showing.
         let escape_taken = self.dialog_open()
@@ -6423,10 +6434,11 @@ impl YTDugem {
             self.toggle_palette();
         }
         if search {
+            self.expanded = false;
             ctx.memory_mut(|m| m.request_focus(search_box::input_id()));
         }
         if local {
-            self.page = Page::Local;
+            self.navigate(Page::Local);
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique("local-import")));
         }
         if quit {
@@ -6437,7 +6449,8 @@ impl YTDugem {
             self.sheet_back(ctx);
         }
         ctx.input_mut(|i| {
-            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) {
+            let play = pressed_once(i, egui::Modifiers::CTRL, egui::Key::Enter);
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) && play && !blocked {
                 let tracks = match self.page {
                     Page::Local => self.library.local.clone(),
                     Page::Search => self.results.clone(),
@@ -6452,17 +6465,17 @@ impl YTDugem {
                     self.start_tracks(tracks, 0, "Selection");
                 }
             }
-            if i.key_pressed(egui::Key::F11) {
+            if !blocked && pressed_once(i, egui::Modifiers::NONE, egui::Key::F11) {
                 self.expanded = !self.expanded;
             }
         });
-        if self.expanded && !typing {
+        if self.expanded && !blocked {
             ctx.input(|i| {
                 for (key, pane) in [
                     (egui::Key::L, PlayerPane::Lyrics),
                     (egui::Key::Q, PlayerPane::Queue),
                 ] {
-                    if !i.modifiers.any() && i.key_pressed(key) {
+                    if !i.modifiers.any() && pressed_once(i, egui::Modifiers::NONE, key) {
                         self.tab = if self.tab == pane {
                             PlayerPane::Main
                         } else {
@@ -6472,15 +6485,17 @@ impl YTDugem {
                 }
             });
         }
-        if !typing {
+        if !blocked {
             ctx.input_mut(|i| {
-                if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft) {
+                let back = pressed_once(i, egui::Modifiers::ALT, egui::Key::ArrowLeft);
+                if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft) && back {
                     self.previous();
                 }
-                if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight) {
+                let forward = pressed_once(i, egui::Modifiers::ALT, egui::Key::ArrowRight);
+                if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight) && forward {
                     self.skip_next();
                 }
-                if i.key_pressed(egui::Key::Space) {
+                if !i.modifiers.any() && pressed_once(i, egui::Modifiers::NONE, egui::Key::Space) {
                     self.toggle();
                 }
             });
