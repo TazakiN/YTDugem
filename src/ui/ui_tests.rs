@@ -471,3 +471,39 @@ mod slider_throttle {
         assert_eq!(app.audio_filter_sent, sent);
     }
 }
+
+fn click_at(h: &mut Harness<'static, YTDugem>, pos: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(pos));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+}
+
+#[test]
+fn sign_in_backdrop_click_keeps_a_running_sign_in() {
+    let mut app = app();
+    app.sign_in.open = true;
+    app.sign_in.busy = true;
+    app.sign_in.in_window = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    click_at(&mut h, egui::pos2(40.0, 450.0));
+    assert!(h.state().sign_in.open);
+    assert!(h.state().sign_in.busy);
+}
+
+#[test]
+fn sign_in_backdrop_click_closes_an_idle_dialog() {
+    let mut app = app();
+    app.sign_in.open = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    click_at(&mut h, egui::pos2(40.0, 450.0));
+    assert!(!h.state().sign_in.open);
+}
