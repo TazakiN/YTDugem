@@ -155,12 +155,23 @@ impl YTDugem {
                 .size(13.0)
                 .color(MUTED),
         );
-        if c.continuation.is_some()
-            && ui
-                .add_enabled(!self.busy, egui::Button::new("Load more tracks"))
-                .clicked()
-        {
-            self.more_collection();
+        if c.continuation.is_some() {
+            ui.horizontal(|ui| {
+                if self.collection_more_failed {
+                    ui.label(RichText::new("Could not load more.").color(MUTED));
+                }
+                let label = if self.collection_more_failed {
+                    "Try again"
+                } else {
+                    "Load more tracks"
+                };
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(label))
+                    .clicked()
+                {
+                    self.more_collection();
+                }
+            });
         }
     }
 

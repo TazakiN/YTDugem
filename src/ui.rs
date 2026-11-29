@@ -259,6 +259,8 @@ pub struct YTDugem {
     home_pending: usize,
     home_token: Option<String>,
     home_more: bool,
+    /// The last "Load more music" request failed; its button stays for another try.
+    home_more_failed: bool,
     recents: Vec<Track>,
     /// Pull to refresh on Home; see `pull_refresh`.
     home_pull: pull_refresh::Pull,
@@ -274,6 +276,8 @@ pub struct YTDugem {
     collection_item: Option<ShelfItem>,
     /// Why the collection page could not load; shown in place of the spinner.
     collection_error: Option<String>,
+    /// The last "Load more tracks" request failed; its button stays for another try.
+    collection_more_failed: bool,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     /// Short results (signed in, downloaded, errors) shown as toasts instead of page text.
@@ -604,6 +608,7 @@ impl YTDugem {
             home_pending: 0,
             home_token: None,
             home_more: false,
+            home_more_failed: false,
             recents: vec![],
             home_pull: Default::default(),
             home_stale: None,
@@ -614,6 +619,7 @@ impl YTDugem {
             collection_request: 0,
             collection_item: None,
             collection_error: None,
+            collection_more_failed: false,
             tx,
             rx,
             // Top right, below the top bar so the account button stays clear.
@@ -857,6 +863,7 @@ impl YTDugem {
         self.recents.clear();
         self.home_token = None;
         self.home_more = false;
+        self.home_more_failed = false;
         // Upstream loadHome: Home, signed-in Recently played, then HOME_SUPPLEMENT_BROWSE_IDS.
         self.home_pending =
             1 + services::HOME_SUPPLEMENT_BROWSE_IDS.len() + usize::from(self.account.is_some());
@@ -884,8 +891,9 @@ impl YTDugem {
         if self.home_more {
             return;
         }
-        if let Some(token) = self.home_token.take() {
+        if let Some(token) = self.home_token.clone() {
             self.home_more = true;
+            self.home_more_failed = false;
             let tx = self.tx.clone();
             let id = self.home_request;
             std::thread::spawn(move || {
@@ -927,6 +935,7 @@ impl YTDugem {
             self.collection = None;
             self.collection_item = Some(item.clone());
             self.collection_error = None;
+            self.collection_more_failed = false;
             self.navigate(Page::Collection);
             let tx = self.tx.clone();
             std::thread::spawn(move || {
@@ -941,8 +950,13 @@ impl YTDugem {
         if self.busy {
             return;
         }
-        if let Some(token) = self.collection.as_mut().and_then(|c| c.continuation.take()) {
+        if let Some(token) = self
+            .collection
+            .as_ref()
+            .and_then(|c| c.continuation.clone())
+        {
             self.busy = true;
+            self.collection_more_failed = false;
             let tx = self.tx.clone();
             let id = self.collection_request;
             std::thread::spawn(move || {
@@ -1374,11 +1388,13 @@ impl YTDugem {
         self.recents.clear();
         self.home_token = None;
         self.home_more = false;
+        self.home_more_failed = false;
         self.home_pending = 0;
         self.explore.reset();
         self.artists.reset();
         self.collection = None;
         self.collection_error = None;
+        self.collection_more_failed = false;
         self.lyrics.clear();
         self.lyrics_provider.clear();
         self.lyrics_message.clear();
@@ -4500,6 +4516,9 @@ impl YTDugem {
                             }
                         }
                         Err(e) => {
+                            if !first_page {
+                                self.home_more_failed = true;
+                            }
                             if self.home.is_empty() {
                                 self.toast_error(e);
                             }
@@ -4563,7 +4582,7 @@ impl YTDugem {
                         }
                         // The page itself failed: say so there, with Retry, instead of spinning.
                         Err(e) if self.collection.is_none() => self.collection_error = Some(e),
-                        Err(e) => self.toast_error(e),
+                        Err(_) => self.collection_more_failed = true,
                     }
                 }
                 Event::Imported(r) => {
@@ -5465,8 +5484,20 @@ impl YTDugem {
                 self.load_home();
             }
         }
-        if self.home_token.is_some() && ui.button("Load more music").clicked() {
-            self.more_home();
+        if self.home_token.is_some() && !self.home_more {
+            ui.horizontal(|ui| {
+                if self.home_more_failed {
+                    ui.label(RichText::new("Could not load more.").color(MUTED));
+                }
+                let label = if self.home_more_failed {
+                    "Try again"
+                } else {
+                    "Load more music"
+                };
+                if ui.button(label).clicked() {
+                    self.more_home();
+                }
+            });
         }
     }
     /// Titled rows of cards (Home and Explore shelves); a click opens or plays the card.
@@ -5600,12 +5631,23 @@ impl YTDugem {
             });
             ui.add_space(20.0);
             self.track_list_with(ui, c.tracks, &c.title, playlist_id.is_none(), 0);
-            if c.continuation.is_some()
-                && ui
-                    .add_enabled(!self.busy, egui::Button::new("Load more tracks"))
-                    .clicked()
-            {
-                self.more_collection();
+            if c.continuation.is_some() {
+                ui.horizontal(|ui| {
+                    if self.collection_more_failed {
+                        ui.label(RichText::new("Could not load more.").color(MUTED));
+                    }
+                    let label = if self.collection_more_failed {
+                        "Try again"
+                    } else {
+                        "Load more tracks"
+                    };
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new(label))
+                        .clicked()
+                    {
+                        self.more_collection();
+                    }
+                });
             }
         } else if let Some(e) = self.collection_error.clone() {
             ui.label("Could not load this page. Check your connection or account.");
@@ -8127,6 +8169,36 @@ mod stale_result_tests {
         let mut app = app();
         app.collection_request = 2;
         deliver(&mut app, Event::Collection(1, Err("offline".into())));
+        assert!(app.collection_error.is_none());
+    }
+
+    #[test]
+    fn load_more_home_failure_keeps_the_token() {
+        let mut app = app();
+        app.home = vec![HomeShelf::default()];
+        app.home_token = Some("t".into());
+        // As if `more_home` had started; calling it would spawn a network request.
+        app.home_more = true;
+        let id = app.home_request;
+        deliver(&mut app, Event::Home(id, Err("offline".into())));
+        assert_eq!(app.home_token, Some("t".into()));
+        assert!(!app.home_more);
+        assert!(app.home_more_failed);
+    }
+
+    #[test]
+    fn load_more_collection_failure_keeps_the_token() {
+        let mut app = app();
+        app.collection = Some(Collection {
+            continuation: Some("c".into()),
+            ..Default::default()
+        });
+        app.collection_request = 1;
+        app.busy = true;
+        deliver(&mut app, Event::Collection(1, Err("offline".into())));
+        assert_eq!(app.collection.unwrap().continuation, Some("c".into()));
+        assert!(app.collection_more_failed);
+        assert!(!app.busy);
         assert!(app.collection_error.is_none());
     }
 
