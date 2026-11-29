@@ -336,6 +336,8 @@ pub struct YTDugem {
     skipper: services::sponsorblock::Skipper,
     now_origin: String,
     radio_pending: bool,
+    /// A user's Next asked for the radio: play its first song when it arrives, not before.
+    radio_play_first: bool,
     discord: Presence,
     palette_open: bool,
     palette_query: String,
@@ -664,6 +666,7 @@ impl YTDugem {
             skipper: Default::default(),
             now_origin: "Home".into(),
             radio_pending: false,
+            radio_play_first: false,
             discord: Presence::new(),
             palette_open: false,
             palette_query: String::new(),
@@ -1009,6 +1012,7 @@ impl YTDugem {
             self.active_lyric = None;
             self.lyrics_override = None;
             self.radio_pending = false;
+            self.radio_play_first = false;
             if t.thumbnail.starts_with("https://") {
                 let tx = self.tx.clone();
                 let song = t.clone();
@@ -1272,12 +1276,7 @@ impl YTDugem {
                     return;
                 }
             }
-            if self.library.autoplay
-                && self
-                    .current
-                    .as_ref()
-                    .is_some_and(|t| t.source.starts_with("https://"))
-            {
+            if self.autoplay_can_continue() {
                 self.fetch_radio();
                 self.player.stop();
                 self.status.paused = true;
@@ -1304,6 +1303,34 @@ impl YTDugem {
         }
         self.play(t);
         self.save();
+    }
+    /// Whether AutoPlay can fetch more songs after this one (a radio needs a YouTube track).
+    fn autoplay_can_continue(&self) -> bool {
+        self.library.autoplay
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|t| t.source.starts_with("https://"))
+    }
+    /// Whether a user's Next has anything to go to (upstream `playNext`): the queue, repeat-all
+    /// replaying the current song, or AutoPlay's radio.
+    fn can_skip_next(&self) -> bool {
+        !self.library.queue.is_empty()
+            || (self.repeat == 1 && self.current.is_some())
+            || self.autoplay_can_continue()
+    }
+    /// Next pressed by the user (button, Alt+Right, media key, tray). With nothing queued it
+    /// leaves the song playing, as upstream; with AutoPlay it fetches the radio and moves on only
+    /// when that arrives.
+    fn skip_next(&mut self) {
+        if self.library.queue.is_empty() && !(self.repeat == 1 && self.current.is_some()) {
+            if self.autoplay_can_continue() {
+                self.radio_play_first = true;
+                self.fetch_radio();
+            }
+            return;
+        }
+        self.next(false);
     }
     fn fetch_radio(&mut self) {
         if self.radio_pending {
@@ -1357,6 +1384,7 @@ impl YTDugem {
         self.lyrics_message.clear();
         self.active_lyric = None;
         self.radio_pending = false;
+        self.radio_play_first = false;
         self.bulk_request += 1;
         self.bulk_loading = false;
     }
@@ -2684,7 +2712,7 @@ impl YTDugem {
             for action in tray.poll() {
                 match action {
                     crate::tray::TrayAction::Toggle => self.toggle(),
-                    crate::tray::TrayAction::Next => self.next(false),
+                    crate::tray::TrayAction::Next => self.skip_next(),
                     crate::tray::TrayAction::Previous => self.previous(),
                     crate::tray::TrayAction::Open => {
                         if let Some(hwnd) = self.hwnd {
@@ -4690,12 +4718,16 @@ impl YTDugem {
                         Ok(mut ts) => {
                             ts.retain(|t| t.key() != key);
                             self.library.queue.extend(ts);
-                            if self.status.ended && !self.library.queue.is_empty() {
+                            let play_first = std::mem::take(&mut self.radio_play_first);
+                            if (self.status.ended || play_first) && !self.library.queue.is_empty() {
                                 self.next(false);
                             }
                             self.save();
                         }
-                        Err(e) => self.toast_error(e),
+                        Err(e) => {
+                            self.radio_play_first = false;
+                            self.toast_error(e);
+                        }
                     }
                 }
                 Event::Update(e) => self.update_event(ctx, e),
@@ -4762,7 +4794,7 @@ impl YTDugem {
                 MediaEvent::Toggle => self.toggle(),
                 MediaEvent::Play if self.status.paused => self.toggle(),
                 MediaEvent::Pause if !self.status.paused => self.toggle(),
-                MediaEvent::Next => self.next(false),
+                MediaEvent::Next => self.skip_next(),
                 MediaEvent::Previous => self.previous(),
                 MediaEvent::Seek(s) => {
                     let r = self.player.seek(s);
@@ -4863,8 +4895,15 @@ impl YTDugem {
         {
             self.toggle();
         }
-        if widgets::button(ui, t.next, t.skip, false, "Next · Alt+Right").clicked() {
-            self.next(false);
+        let can_next = self.can_skip_next();
+        if ui
+            .add_enabled_ui(can_next, |ui| {
+                widgets::button(ui, t.next, t.skip, false, "Next · Alt+Right")
+            })
+            .inner
+            .clicked()
+        {
+            self.skip_next();
         }
         if t.extras
             && widgets::button(
@@ -6388,7 +6427,7 @@ impl YTDugem {
                     self.previous();
                 }
                 if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight) {
-                    self.next(false);
+                    self.skip_next();
                 }
                 if i.key_pressed(egui::Key::Space) {
                     self.toggle();
@@ -7958,6 +7997,72 @@ mod stale_result_tests {
 
     fn bulk(id: u64, played: u64, action: PlaylistBulk) -> Event {
         Event::BulkTracks(id, played, action, "x".into(), Ok(vec![Track::default()]))
+    }
+
+    fn youtube_track() -> Track {
+        Track {
+            id: "a".into(),
+            source: "https://music.youtube.com/watch?v=a".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn skip_next_with_nothing_queued_keeps_the_song() {
+        let mut app = app();
+        app.current = Some(Track {
+            source: "/music/a.flac".into(),
+            ..Default::default()
+        });
+        app.library.autoplay = false;
+        let before = app.play_request;
+        app.skip_next();
+        assert_eq!(app.play_request, before);
+        assert!(!app.status.ended);
+        assert!(app.current.is_some());
+    }
+
+    #[test]
+    fn skip_next_rule_covers_queue_repeat_and_autoplay() {
+        let mut app = app();
+        app.library.autoplay = false;
+        assert!(!app.can_skip_next(), "empty queue, nothing playing");
+
+        app.library.queue.push(Track::default());
+        assert!(app.can_skip_next(), "a queued track");
+        app.library.queue.clear();
+
+        app.current = Some(Track {
+            source: "/music/a.flac".into(),
+            ..Default::default()
+        });
+        app.repeat = 1;
+        assert!(app.can_skip_next(), "repeat all replays the current song");
+        app.repeat = 2;
+        assert!(!app.can_skip_next(), "repeat one has nothing to go to");
+        app.repeat = 0;
+
+        app.library.autoplay = true;
+        assert!(!app.can_skip_next(), "a local file can't start a radio");
+        app.current = Some(youtube_track());
+        assert!(app.can_skip_next(), "AutoPlay fetches a radio");
+    }
+
+    #[test]
+    fn skip_next_radio_plays_first_only_when_asked() {
+        let mut app = app();
+        app.current = Some(youtube_track());
+        let key: String = app.current.as_ref().unwrap().key().into();
+        app.radio_request = 1;
+        app.radio_play_first = false;
+        app.status.ended = false;
+        deliver(&mut app, Event::Radio(1, key.clone(), Ok(vec![])));
+        assert!(!app.radio_play_first);
+        assert_eq!(app.current.as_ref().map(Track::key), Some(key.as_str()));
+
+        app.radio_play_first = true;
+        deliver(&mut app, Event::Radio(1, key, Err("x".into())));
+        assert!(!app.radio_play_first);
     }
 
     #[test]

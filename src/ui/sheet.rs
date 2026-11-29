@@ -988,7 +988,7 @@ impl YTDugem {
         let slot = rect.width() / 3.0;
         let center = |i: f32| Pos2::new(rect.left() + slot * (i + 0.5), rect.center().y);
         let has_previous = !self.previous.is_empty() || self.status.position > 3.0;
-        let has_next = !self.library.queue.is_empty() || self.library.autoplay;
+        let has_next = self.can_skip_next();
         let items = [
             (Icon::Rewind, 48.0, has_previous, "Previous · Alt+Left"),
             (
@@ -1045,7 +1045,7 @@ impl YTDugem {
                 match i {
                     0 => self.previous(),
                     1 => self.toggle(),
-                    _ => self.next(false),
+                    _ => self.skip_next(),
                 }
             }
         }
