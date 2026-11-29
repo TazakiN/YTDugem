@@ -120,14 +120,15 @@ HTTP errors, geoblocks and rate limits can stop any individual source from worki
 |---|---|
 | Ctrl+F | Search |
 | Ctrl+L | Local import |
+| Ctrl+K | Command palette (search YouTube Music) |
 | Ctrl+, | Settings |
 | / | On the Settings page: focus the settings search |
 | Enter | Submit |
 | Up / Down, Enter, Esc | In the search box: choose a recent search or suggestion, search for it, close the list |
 | Ctrl+Enter | Play the first local, search or collection result |
-| Space | Play/pause (outside text fields) |
+| Space | Play/pause (not while typing or in a dialog) |
 | Alt+Left / Alt+Right | Previous / next |
-| F11 | Expanded player |
+| F11 | Open or close the expanded player |
 | L / Q | Lyrics / queue in expanded mode |
 | Esc | Close |
 | Ctrl+Q | Quit |

@@ -289,6 +289,58 @@ fn ctrl_comma_opens_settings_and_slash_focuses_its_search() {
 }
 
 #[test]
+fn shortcut_f11_ignores_key_repeat() {
+    let mut h = harness(app(), 1440.0, 900.0);
+    h.key_down(egui::Key::F11);
+    h.run_steps(2);
+    // Still held: egui marks this second press as an OS repeat.
+    h.key_down(egui::Key::F11);
+    h.run_steps(2);
+    assert!(h.state().expanded, "held F11 toggles once");
+    h.event(egui::Event::Key {
+        key: egui::Key::F11,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.key_press(egui::Key::F11);
+    h.run_steps(30);
+    assert!(!h.state().expanded, "a fresh press toggles again");
+}
+
+#[test]
+fn shortcut_ctrl_f_closes_the_expanded_player() {
+    let mut app = app();
+    app.expanded = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.run_steps(30);
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::F);
+    h.run_steps(30);
+    assert!(!h.state().expanded);
+    assert!(h.ctx.memory(|m| m.has_focus(search_box::input_id())));
+}
+
+#[test]
+fn shortcut_ctrl_l_goes_through_history() {
+    let mut h = harness(app(), 1440.0, 900.0);
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::L);
+    h.run_steps(2);
+    assert_eq!(h.state().page, Page::Local);
+    assert_eq!(h.state().nav.last(), Some(&Page::Home));
+}
+
+#[test]
+fn shortcut_ctrl_enter_waits_for_dialogs() {
+    let mut app = search_app();
+    app.stats.confirm_clear = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.state().current.is_none());
+}
+
+#[test]
 fn escape_closes_the_playlist_dialog() {
     let mut app = app();
     app.playlist_dialog = Some(PlaylistDialog::Create {
