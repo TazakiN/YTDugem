@@ -368,6 +368,9 @@ pub struct YTDugem {
     frames: u32,
     /// The upcoming track's resolved stream (key, stream, when), prepared while this one plays.
     prepared: Option<(String, Stream, Instant)>,
+    /// The track whose stream was last opened again after mpv could not open it, and when; a
+    /// stream URL is no longer probed before playback, so a refused one gets one fresh retry.
+    reopened: Option<(String, Instant)>,
     /// Key of the track being prepared now, so one resolution runs at a time.
     preparing: Option<String>,
     /// With shuffle on, the queue entry Next will take, chosen early so it can be prepared.
@@ -693,6 +696,7 @@ impl YTDugem {
             screenshot_image: Arc::default(),
             frames: 0,
             prepared: None,
+            reopened: None,
             preparing: None,
             next_pick: None,
             fade: None,
@@ -1615,6 +1619,11 @@ impl YTDugem {
         self.status.paused = true;
         self.status.ended = true;
         self.discord.clear();
+    }
+    /// The current track, to open again on a fresh stream URL after mpv could not open it.
+    fn reopen_target(&self, position: f64) -> Option<Track> {
+        let t = self.current.as_ref()?;
+        should_reopen(t, position, self.reopened.as_ref()).then(|| t.clone())
     }
     /// Queue `t` for download (upstream `DesktopDownloadQueue.enqueue`): a track already queued or
     /// running is not added twice; a failed one is retried.
@@ -4775,8 +4784,13 @@ impl YTDugem {
                     if let Some(t) = &self.current {
                         crate::player::forget_stream(&t.source);
                     }
-                    self.stop();
-                    self.toast_error("Audio could not be opened. Check your connection or sign-in, then try again.");
+                    if let Some(t) = self.reopen_target(s.position) {
+                        self.reopened = Some((t.key().to_owned(), Instant::now()));
+                        self.play(t);
+                    } else {
+                        self.stop();
+                        self.toast_error("Audio could not be opened. Check your connection or sign-in, then try again.");
+                    }
                 } else if s.ended {
                     self.next(true);
                 } else {
@@ -5297,6 +5311,7 @@ impl YTDugem {
         if !ui.is_rect_visible(rect) {
             return response.clicked();
         }
+        warm_on_hover(ui, &response, track);
         let active = self
             .current
             .as_ref()
@@ -6062,6 +6077,20 @@ mod playlist_tests {
             source: source.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_stream_that_fails_to_open_is_reopened_once() {
+        let song = track("abc", "https://music.youtube.com/watch?v=abc");
+        assert!(should_reopen(&song, 0.0, None));
+        let just_now = ("abc".to_owned(), Instant::now());
+        assert!(!should_reopen(&song, 0.0, Some(&just_now)));
+        let other = ("xyz".to_owned(), Instant::now());
+        assert!(should_reopen(&song, 0.0, Some(&other)));
+        // Lost mid-song: starting over from the top would be worse than the error.
+        assert!(!should_reopen(&song, 95.0, None));
+        let file = track("", r"C:\Music\a.opus");
+        assert!(!should_reopen(&file, 0.0, None));
     }
 
     #[test]
@@ -7556,6 +7585,34 @@ fn cover_uv(image: Vec2, target: Vec2) -> Rect {
 
 /// A list row's hover or now-playing tint. Liquid Glass rounds it concentric with the 8 px
 /// corners of the artwork inset in the row.
+/// Whether a YouTube track that mpv could not open gets one more try on a fresh stream URL:
+/// YouTube's media server now and then refuses a URL its player request just gave. Only when it
+/// failed to start (not a connection lost mid-song), and once a minute, so a track that cannot
+/// play ends with an error instead of a loop.
+fn should_reopen(t: &Track, position: f64, reopened: Option<&(String, Instant)>) -> bool {
+    let recent =
+        reopened.is_some_and(|(key, at)| key == t.key() && at.elapsed() < Duration::from_secs(60));
+    is_youtube_track(t) && position < 1.0 && !recent
+}
+
+/// How long the pointer rests on a song row before its stream is resolved ahead of the click.
+const WARM_DWELL: f32 = 0.15;
+
+/// Resolve a song row's stream while the pointer rests on it or presses it, so the click that
+/// follows plays from the cache instead of waiting on YouTube.
+fn warm_on_hover(ui: &egui::Ui, response: &egui::Response, track: &Track) {
+    if !response.hovered() || !track.source.starts_with("https://") {
+        return;
+    }
+    let still = ui.input(|i| i.pointer.time_since_last_movement());
+    if still >= WARM_DWELL || response.is_pointer_button_down_on() {
+        crate::player::warm_stream(&track.source);
+    } else {
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f32(WARM_DWELL - still));
+    }
+}
+
 fn row_highlight(ui: &egui::Ui, rect: Rect, classic_radius: f32, active: bool) {
     // white_alpha is perceptual: over the darker glass page, Classic's tint reads as a grey slab.
     let (radius, alpha) = match (glass(ui), active) {

@@ -213,8 +213,9 @@ fn visitor_data(client: &reqwest::blocking::Client) -> Result<String> {
 /// `AudioStream` gets it (https://github.com/elianiva/meiro, GPL-3.0, `youtube/playback.go`):
 /// one anonymous InnerTube `player` request as the visionOS YouTube app,
 /// the same client yt-dlp's fast path uses, without starting yt-dlp (about 1.5 s of process
-/// start-up on Windows, plus its extraction). The URL is probed before it is handed out, because
-/// the media server now and then refuses one the player just gave.
+/// start-up on Windows, plus its extraction). The URL is not probed first: the media server now
+/// and then refuses one the player just gave, and the UI then opens the track once more on a
+/// fresh URL, which costs less than a probe request on every track.
 pub fn audio_stream(video_id: &str) -> Result<(String, f64)> {
     if !valid_video_id(video_id) {
         bail!("Not a YouTube video ID: {video_id}");
@@ -250,17 +251,7 @@ pub fn audio_stream(video_id: &str) -> Result<(String, f64)> {
         .send()?
         .error_for_status()?
         .json()?;
-    let (url, seconds) = parse_audio_stream(&response)?;
-    let probe = client
-        .get(&url)
-        .header("Range", "bytes=0-0")
-        .header("User-Agent", BROWSER_USER_AGENT)
-        .send()?;
-    let status = probe.status();
-    if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
-        bail!("The audio stream answers HTTP {status}");
-    }
-    Ok((url, seconds))
+    parse_audio_stream(&response)
 }
 
 /// The audio-only format of the highest bitrate that has a direct URL, as yt-dlp's `bestaudio`

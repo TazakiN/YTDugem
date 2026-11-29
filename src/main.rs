@@ -67,6 +67,8 @@ fn main() -> eframe::Result {
     })?;
     update::cleanup();
     auth::sweep_leftovers();
+    // So the first track played starts without waiting for mpv to launch.
+    player::start_spare();
     let icon = image::load_from_memory(include_bytes!("../assets/icon.png"))
         .ok()
         .map(|image| {
