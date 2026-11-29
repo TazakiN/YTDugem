@@ -37,7 +37,7 @@ pub(super) struct Stats {
     /// The revision last written; a slower, older save never replaces a newer file.
     written: Arc<Mutex<u64>>,
     period: Period,
-    confirm_clear: bool,
+    pub(super) confirm_clear: bool,
     report: Option<Report>,
 }
 
@@ -480,6 +480,9 @@ impl YTDugem {
                     close = widgets::action(ui, widgets::Action::Ghost, "Cancel").clicked();
                 });
             });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
         if confirmed {
             self.clear_stats();
             self.toast_success("Listening stats cleared");

@@ -259,6 +259,18 @@ fn tabs_and_library_entries_navigate() {
 }
 
 #[test]
+fn load_failure_shows_retry_on_the_collection_page() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.page = Page::Collection;
+    app.collection = None;
+    app.collection_error = Some("offline".into());
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Retry");
+    assert!(h.query_by_label("Loading collection…").is_none());
+}
+
+#[test]
 fn ctrl_comma_opens_settings_and_slash_focuses_its_search() {
     let mut h = harness(app(), 1440.0, 900.0);
     h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Comma);
@@ -274,6 +286,86 @@ fn ctrl_comma_opens_settings_and_slash_focuses_its_search() {
     h.event(egui::Event::Text("a/".into()));
     h.run_steps(2);
     assert_eq!(h.state().settings_query, "a/");
+}
+
+#[test]
+fn escape_closes_the_playlist_dialog() {
+    let mut app = app();
+    app.playlist_dialog = Some(PlaylistDialog::Create {
+        name: String::new(),
+        privacy: "PRIVATE".into(),
+        seed: None,
+    });
+    let mut h = harness(app, 1440.0, 900.0);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().playlist_dialog.is_none());
+}
+
+#[test]
+fn escape_closes_the_delete_download_dialog() {
+    let mut app = app();
+    app.library.local = vec![track(0)];
+    app.delete_download = Some(track(0));
+    let mut h = harness(app, 1440.0, 900.0);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().delete_download.is_none());
+    assert_eq!(
+        h.state().library.local,
+        vec![track(0)],
+        "nothing is deleted"
+    );
+}
+
+#[test]
+fn escape_closes_the_clear_stats_dialog() {
+    let mut app = app();
+    app.stats.confirm_clear = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().stats.confirm_clear);
+}
+
+#[test]
+fn escape_closes_the_switch_account_dialog() {
+    let mut app = app();
+    app.account = Some(Account::default());
+    // Already loaded, so drawing starts no network fetch.
+    app.account_playlists = Some(vec![]);
+    app.switch_account = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().switch_account);
+}
+
+#[test]
+fn escape_closes_a_dialog_before_the_player_sheet() {
+    let mut app = app();
+    app.expanded = true;
+    app.stats.confirm_clear = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.run_steps(30);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().stats.confirm_clear);
+    assert!(h.state().expanded, "the sheet behind the dialog stays open");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().expanded);
+}
+
+#[test]
+fn escape_still_closes_the_player_sheet() {
+    let mut app = app();
+    app.expanded = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.run_steps(30);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().expanded);
 }
 
 #[test]
