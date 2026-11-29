@@ -40,7 +40,7 @@ fn typed_path(text: &str) -> PathBuf {
     PathBuf::from(text.trim().trim_matches('"'))
 }
 
-struct ExportDialog {
+pub(super) struct ExportDialog {
     title: String,
     tracks: Vec<Track>,
     path: String,
@@ -51,7 +51,7 @@ struct ExportDialog {
 /// The export dialog and the running import or export.
 #[derive(Default)]
 pub(super) struct PlaylistFiles {
-    export: Option<ExportDialog>,
+    pub(super) export: Option<ExportDialog>,
     export_rx: Option<Receiver<Result<PathBuf, String>>>,
     import_path: String,
     import_rx: Option<Receiver<Result<(String, Parsed), String>>>,
@@ -178,6 +178,9 @@ impl YTDugem {
                     }
                 });
             });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
         if start {
             dialog.error.clear();
             let path = typed_path(&dialog.path);

@@ -15,9 +15,9 @@ pub(super) enum UpdateEvent {
 #[derive(Default)]
 pub(super) struct Updates {
     checking: bool,
-    available: Option<Release>,
+    pub(super) available: Option<Release>,
     /// The dialog is open.
-    prompt: bool,
+    pub(super) prompt: bool,
     /// Download progress, 0 to 1, while the package downloads.
     downloading: Option<f32>,
     /// The extracted package, ready to swap in.
@@ -258,6 +258,9 @@ impl YTDugem {
                     });
                 }
             });
+        if !self.updates.applying && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            later = true;
+        }
         if install {
             self.download_update();
         }

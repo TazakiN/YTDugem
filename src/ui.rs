@@ -805,6 +805,17 @@ impl YTDugem {
             }
         }
     }
+    /// Whether a dialog that handles its own Esc is showing. The shell then leaves Esc to it.
+    fn dialog_open(&self) -> bool {
+        self.palette_open
+            || self.sign_in.open
+            || self.switch_account
+            || self.playlist_dialog.is_some()
+            || self.delete_download.is_some()
+            || self.stats.confirm_clear
+            || self.playlist_files.export.is_some()
+            || (self.updates.available.is_some() && self.updates.prompt)
+    }
     fn navigate(&mut self, page: Page) {
         if self.page != page {
             self.nav.push(self.page.clone());
@@ -5138,6 +5149,9 @@ impl YTDugem {
                     }
                 });
             });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
         if confirmed {
             self.delete_download_file(&track);
         }
@@ -6219,9 +6233,11 @@ impl YTDugem {
             gpu.free_retired();
         }
         let typing = ctx.egui_wants_keyboard_input();
-        // While the palette is open it owns Escape (its modal closes on it), and so does the
-        // focused search box (it closes its list, then leaves the box).
-        let escape_taken = self.palette_open || ctx.memory(|m| m.has_focus(search_box::input_id()));
+        // A dialog, the palette, an open menu or the focused search box handles Escape itself;
+        // the shell only takes it when none of them is showing.
+        let escape_taken = self.dialog_open()
+            || egui::Popup::is_any_open(ctx)
+            || ctx.memory(|m| m.has_focus(search_box::input_id()));
         let (search, local, quit, escape, palette, settings) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::F),
@@ -6278,9 +6294,6 @@ impl YTDugem {
         }
         if escape {
             self.sheet_back(ctx);
-            if self.sign_in.open {
-                self.dismiss_sign_in();
-            }
         }
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) {
