@@ -3,7 +3,6 @@ use crate::{
     services::LyricLine,
 };
 use anyhow::{anyhow, Result};
-use hmac::Mac;
 use serde_json::Value;
 use std::{io::Read, time::Duration};
 
@@ -19,14 +18,6 @@ pub struct Provider {
     pub label: &'static str,
     pub detail: &'static str,
     pub word_timed: bool,
-    pub key_id: Option<&'static str>,
-}
-
-pub fn key_configured(key_id: &str) -> Result<bool> {
-    crate::store::key_configured(key_id)
-}
-pub fn save_key(key_id: &str, value: &str) -> Result<()> {
-    crate::store::save_key(key_id, value)
 }
 
 pub const PROVIDERS: &[Provider] = &[
@@ -35,105 +26,66 @@ pub const PROVIDERS: &[Provider] = &[
         label: "lrc.red",
         detail: "Apple lyrics by recording",
         word_timed: true,
-        key_id: None,
     },
     Provider {
         id: "bini_lyrics",
         label: "BiniLyrics",
         detail: "Apple lyrics matched by recording",
         word_timed: true,
-        key_id: None,
     },
     Provider {
         id: "betterlyrics",
         label: "BetterLyrics",
         detail: "Apple Music word-timed lyrics",
         word_timed: true,
-        key_id: None,
     },
     Provider {
         id: "betterlyrics_portato",
         label: "BetterLyrics Portato",
         detail: "QQ Music karaoke lyrics",
         word_timed: true,
-        key_id: None,
-    },
-    Provider {
-        id: "paxsenix",
-        label: "PaxSenix",
-        detail: "Apple Music lyrics",
-        word_timed: true,
-        key_id: None,
-    },
-    Provider {
-        id: "paxsenix_spotify",
-        label: "PaxSenix: Spotify",
-        detail: "Spotify lyrics (API key required)",
-        word_timed: false,
-        key_id: Some("paxsenix"),
-    },
-    Provider {
-        id: "paxsenix_musixmatch",
-        label: "PaxSenix: Musixmatch",
-        detail: "Musixmatch lyrics (API key required)",
-        word_timed: true,
-        key_id: Some("paxsenix"),
     },
     Provider {
         id: "lyrics_plus",
         label: "LyricsPlus",
         detail: "Community-hosted syllable timing",
         word_timed: true,
-        key_id: None,
     },
     Provider {
         id: "unison",
         label: "Unison",
         detail: "Community contributed lyrics",
         word_timed: true,
-        key_id: None,
     },
     Provider {
         id: "youtube_captions",
         label: "YouTube captions",
         detail: "Timed captions for this video",
         word_timed: false,
-        key_id: None,
     },
     Provider {
         id: "youtube_music",
         label: "YouTube Music",
         detail: "Plain lyrics from this video's Lyrics tab",
         word_timed: false,
-        key_id: None,
     },
     Provider {
         id: "kugou",
         label: "KuGou",
         detail: "Line-synced lyrics",
         word_timed: false,
-        key_id: None,
     },
     Provider {
         id: "lrclib",
         label: "LRCLIB",
         detail: "Community line-synced or plain lyrics",
         word_timed: false,
-        key_id: None,
     },
     Provider {
         id: "genius",
         label: "Genius",
         detail: "Plain-text lyrics",
         word_timed: false,
-        key_id: None,
-    },
-    Provider {
-        id: "musixmatch",
-        label: "Musixmatch",
-        detail: "Rich-sync lyrics with subtitle fallback",
-        word_timed: true,
-        key_id: None,
     },
 ];
 
@@ -183,9 +135,6 @@ pub fn lookup(
             "bini_lyrics" => bini_lyrics(track),
             "betterlyrics" => betterlyrics(track),
             "betterlyrics_portato" => betterlyrics_portato(track),
-            "paxsenix" => paxsenix(track),
-            "paxsenix_spotify" => paxsenix_keyed(track, "spotify", only.is_some()),
-            "paxsenix_musixmatch" => paxsenix_keyed(track, "musixmatch", only.is_some()),
             "lyrics_plus" => lyrics_plus(track),
             "youtube_music" => youtube_music(track),
             "youtube_captions" => youtube_captions(track),
@@ -193,7 +142,6 @@ pub fn lookup(
             "unison" => unison(track),
             "kugou" => kugou(track),
             "genius" => genius(track),
-            "musixmatch" => musixmatch(track),
             _ => unreachable!("all offered providers have handlers"),
         };
         match found {
@@ -599,719 +547,6 @@ fn lyrics_plus(track: &Track) -> Result<Option<Vec<LyricLine>>> {
         }
     }
     Ok(None)
-}
-
-fn paxsenix_keyed(track: &Track, service: &str, explicit: bool) -> Result<Option<Vec<LyricLine>>> {
-    let Some(key) = paxsenix_key(crate::store::lyric_key("paxsenix")?, explicit)? else {
-        return Ok(None);
-    };
-    let client = http()?;
-    if service == "spotify" {
-        let search = paxsenix_search_url("spotify/search", &track.title, &track.artist)?;
-        let id = get(client.get(search).bearer_auth(&key))?
-            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-            .and_then(|root| paxsenix_best_candidate(&root, track))
-            .map(|candidate| candidate.id);
-        if let Some(id) = id {
-            let lyrics = paxsenix_lyrics_url("lyrics/spotify", &id)?;
-            if let Some(lines) = get(client.get(lyrics).bearer_auth(&key))?
-                .and_then(|body| parse_provider(&body))
-                .filter(|lines| usable(lines))
-            {
-                return Ok(Some(lines));
-            }
-        }
-    } else {
-        let lyrics = paxsenix_musixmatch_url(track)?;
-        if let Some(lines) = get(client.get(lyrics).bearer_auth(&key))?
-            .and_then(|body| parse_provider(&body))
-            .filter(|lines| usable(lines))
-        {
-            return Ok(Some(lines));
-        }
-    }
-    let fallback = paxsenix_search_url("lyrics/lrcget", &track.title, &track.artist)?;
-    Ok(get(client.get(fallback).bearer_auth(&key))?
-        .and_then(|body| parse_paxsenix_lrcget(&body, track))
-        .filter(|lines| usable(lines)))
-}
-
-fn paxsenix_key(key: Option<String>, explicit: bool) -> Result<Option<String>> {
-    let key = key.unwrap_or_default();
-    let key = key.trim();
-    let key = key
-        .strip_prefix("Bearer ")
-        .or_else(|| {
-            key.get(..7)
-                .filter(|prefix| prefix.eq_ignore_ascii_case("Bearer "))
-                .map(|_| &key[7..])
-        })
-        .unwrap_or(key)
-        .trim();
-    if key.is_empty() && explicit {
-        Err(anyhow!(
-            "Configure a PaxSenix API key in Settings to use this provider"
-        ))
-    } else if key.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(key.to_owned()))
-    }
-}
-
-fn paxsenix_search_url(path: &str, title: &str, artist: &str) -> Result<reqwest::Url> {
-    let mut url = reqwest::Url::parse(&format!("https://api.paxsenix.org/{path}"))?;
-    url.query_pairs_mut()
-        .append_pair("q", &format!("{title} {artist}"));
-    Ok(url)
-}
-
-fn paxsenix_lyrics_url(path: &str, id: &str) -> Result<reqwest::Url> {
-    let mut url = reqwest::Url::parse(&format!("https://api.paxsenix.org/{path}"))?;
-    url.query_pairs_mut().append_pair("id", id);
-    Ok(url)
-}
-
-fn paxsenix_musixmatch_url(track: &Track) -> Result<reqwest::Url> {
-    let mut url = reqwest::Url::parse("https://api.paxsenix.org/lyrics/musixmatch")?;
-    url.query_pairs_mut()
-        .append_pair("t", &track.title)
-        .append_pair("a", &track.artist)
-        .append_pair("d", &seconds(track));
-    Ok(url)
-}
-
-struct PaxSenixCandidate {
-    id: String,
-    score: i32,
-    duration_distance: f64,
-}
-
-fn paxsenix_best_candidate(root: &Value, track: &Track) -> Option<PaxSenixCandidate> {
-    fn objects<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
-        match value {
-            Value::Object(map) => {
-                out.push(value);
-                for child in map.values() {
-                    objects(child, out);
-                }
-            }
-            Value::Array(items) => items.iter().for_each(|item| objects(item, out)),
-            _ => (),
-        }
-    }
-    let mut candidates = Vec::new();
-    objects(root, &mut candidates);
-    candidates
-        .into_iter()
-        .filter_map(|item| {
-            let metadata = item.get("attributes").unwrap_or(item);
-            let id = ["id", "trackId", "track_id", "realId"]
-                .iter()
-                .find_map(|key| item.get(*key).and_then(json_scalar_string))
-                .or_else(|| {
-                    ["id", "trackId", "track_id", "realId"]
-                        .iter()
-                        .find_map(|key| metadata.get(*key).and_then(json_scalar_string))
-                })?;
-            let title = ["name", "title", "trackName", "track_name"]
-                .iter()
-                .find_map(|key| metadata.get(*key).and_then(Value::as_str))?;
-            let artist = ["artistName", "artist_name", "artist"]
-                .iter()
-                .find_map(|key| metadata.get(*key).and_then(paxsenix_artist))
-                .unwrap_or_default();
-            let duration = ["durationInMillis", "durationMs", "duration_ms", "duration"]
-                .iter()
-                .find_map(|key| metadata.get(*key).and_then(Value::as_f64))
-                .map(|duration| {
-                    if duration >= 10_000.0 {
-                        duration / 1000.0
-                    } else {
-                        duration
-                    }
-                });
-            let title_score = paxsenix_title_score(title, &track.title);
-            let score = title_score
-                + paxsenix_text_score(&artist, &track.artist, 15, 5)
-                + match (duration, track.duration > 0.0 && track.duration.is_finite()) {
-                    (Some(duration), true) if (duration - track.duration).abs() < 3.0 => 10,
-                    (Some(duration), true) if (duration - track.duration).abs() < 10.0 => 5,
-                    _ => 0,
-                };
-            Some(PaxSenixCandidate {
-                id,
-                score: if title_score > 0 { score } else { 0 },
-                duration_distance: duration
-                    .filter(|_| track.duration > 0.0 && track.duration.is_finite())
-                    .map_or(f64::MAX, |duration| (duration - track.duration).abs()),
-            })
-        })
-        .filter(|candidate| candidate.score >= 10)
-        .max_by(|a, b| {
-            a.score
-                .cmp(&b.score)
-                .then_with(|| b.duration_distance.total_cmp(&a.duration_distance))
-        })
-}
-
-fn json_scalar_string(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| value.as_i64().map(|number| number.to_string()))
-}
-
-fn paxsenix_artist(value: &Value) -> Option<String> {
-    match value {
-        Value::String(name) => Some(name.clone()),
-        Value::Object(map) => ["name", "artistName", "title"]
-            .iter()
-            .find_map(|key| map.get(*key).and_then(Value::as_str).map(str::to_owned)),
-        Value::Array(items) => Some(
-            items
-                .iter()
-                .filter_map(paxsenix_artist)
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
-        _ => None,
-    }
-}
-
-fn paxsenix_text_score(candidate: &str, wanted: &str, exact: i32, partial: i32) -> i32 {
-    let candidate_normalized = normalize(candidate);
-    let wanted_normalized = normalize(wanted);
-    if candidate_normalized.is_empty() || wanted_normalized.is_empty() {
-        0
-    } else if candidate_normalized == wanted_normalized {
-        exact
-    } else if candidate_normalized.contains(&wanted_normalized)
-        || wanted_normalized.contains(&candidate_normalized)
-    {
-        partial
-    } else {
-        0
-    }
-}
-
-fn paxsenix_title_score(candidate: &str, wanted: &str) -> i32 {
-    let candidate_normalized = normalize(candidate);
-    let wanted_normalized = normalize(wanted);
-    if candidate_normalized == wanted_normalized && !wanted_normalized.is_empty() {
-        20
-    } else if paxsenix_featured_title(&candidate_normalized, &wanted_normalized) {
-        10
-    } else {
-        0
-    }
-}
-
-fn paxsenix_featured_title(candidate: &str, wanted: &str) -> bool {
-    let Some(suffix) = candidate.strip_prefix(wanted) else {
-        return false;
-    };
-    ["feat", "ft", "featuring"]
-        .iter()
-        .any(|marker| suffix.starts_with(marker) && suffix.len() > marker.len())
-}
-
-fn parse_paxsenix_lrcget(raw: &str, track: &Track) -> Option<Vec<LyricLine>> {
-    let root: Value = serde_json::from_str(raw).ok()?;
-    let documents = root.get("lyrics")?.as_array()?;
-    documents
-        .iter()
-        .filter_map(|document| {
-            let metadata = document.get("attributes").unwrap_or(document);
-            let title = ["name", "title", "trackName", "track_name"]
-                .iter()
-                .find_map(|key| metadata.get(*key).and_then(Value::as_str))
-                .unwrap_or_default();
-            let artist = ["artistName", "artist_name", "artist"]
-                .iter()
-                .find_map(|key| metadata.get(*key).and_then(paxsenix_artist))
-                .unwrap_or_default();
-            let duration = ["durationInMillis", "durationMs", "duration_ms", "duration"]
-                .iter()
-                .find_map(|key| metadata.get(*key).and_then(Value::as_f64))
-                .map(|duration| {
-                    if duration >= 10_000.0 {
-                        duration / 1000.0
-                    } else {
-                        duration
-                    }
-                });
-            let title_score = paxsenix_title_score(title, &track.title);
-            let score = title_score
-                + paxsenix_text_score(&artist, &track.artist, 15, 5)
-                + match (duration, track.duration > 0.0 && track.duration.is_finite()) {
-                    (Some(duration), true) if (duration - track.duration).abs() < 3.0 => 10,
-                    (Some(duration), true) if (duration - track.duration).abs() < 10.0 => 5,
-                    _ => 0,
-                };
-            if title_score == 0 || score < 10 {
-                return None;
-            }
-            let lyrics = document.get("lyrics").unwrap_or(document);
-            let text = match lyrics {
-                Value::String(text) => text.clone(),
-                _ => lyrics.to_string(),
-            };
-            let lines = parse_provider(&text).filter(|lines| usable(lines))?;
-            let distance = duration
-                .filter(|_| track.duration > 0.0 && track.duration.is_finite())
-                .map_or(f64::MAX, |duration| (duration - track.duration).abs());
-            Some((score, distance, lines))
-        })
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)))
-        .map(|(_, _, lines)| lines)
-}
-
-fn paxsenix(_track: &Track) -> Result<Option<Vec<LyricLine>>> {
-    paxsenix_apple(_track)
-}
-
-fn musixmatch(track: &Track) -> Result<Option<Vec<LyricLine>>> {
-    let search = mxm_signed_url(
-        "track.search",
-        &[
-            ("q_track", &track.title),
-            ("q_artist", &track.artist),
-            ("f_has_lyrics", "1"),
-            ("s_track_rating", "desc"),
-            ("quorum_factor", "1"),
-            ("page_size", "10"),
-            ("page", "1"),
-        ],
-    )?;
-    let Some(body) = mxm_request_with_refresh(search)? else {
-        return Ok(None);
-    };
-    let root: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    let entries = root
-        .pointer("/message/body/track_list")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.get("track"))
-        .collect::<Vec<_>>();
-    let title = normalize(&track.title);
-    let artist = normalize(&track.artist);
-    let best = entries
-        .into_iter()
-        .filter(|item| {
-            let candidate_title = normalize(item["track_name"].as_str().unwrap_or(""));
-            let candidate_artist = normalize(item["artist_name"].as_str().unwrap_or(""));
-            !title.is_empty()
-                && (candidate_title == title
-                    || candidate_title.contains(&title)
-                    || title.contains(&candidate_title))
-                && (artist.is_empty() || candidate_artist.contains(&artist))
-                && (item["track_length"]
-                    .as_f64()
-                    .is_none_or(|d| track.duration <= 0.0 || (d - track.duration).abs() <= 10.0))
-        })
-        .max_by_key(|item| {
-            let exact = normalize(item["track_name"].as_str().unwrap_or("")) == title;
-            let duration = item["track_length"].as_f64().unwrap_or(track.duration);
-            (
-                exact,
-                std::cmp::Reverse(((duration - track.duration).abs() * 1000.0) as i64),
-            )
-        });
-    let Some(best) = best else {
-        return Ok(None);
-    };
-    let id = best["track_id"]
-        .as_i64()
-        .or_else(|| best["track_id"].as_str()?.parse().ok());
-    let Some(id) = id else { return Ok(None) };
-
-    if best["has_richsync"].as_i64().unwrap_or(0) != 0 {
-        let url = mxm_signed_url("track.richsync.get", &[("track_id", &id.to_string())])?;
-        if let Some(raw) = mxm_request_with_refresh(url)? {
-            if let Some(payload) = serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
-                v.pointer("/message/body/richsync/richsync_body")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            }) {
-                let lines = parse_mxm_richsync(&payload);
-                if lines.iter().any(|line| !line.words.is_empty()) {
-                    return Ok(Some(lines));
-                }
-            }
-        }
-    }
-    if best["has_subtitles"].as_i64().unwrap_or(0) == 0 {
-        return Ok(None);
-    }
-    let url = mxm_signed_url(
-        "track.subtitle.get",
-        &[("track_id", &id.to_string()), ("subtitle_format", "mxm")],
-    )?;
-    let Some(raw) = mxm_request_with_refresh(url)? else {
-        return Ok(None);
-    };
-    let root: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    let Some(subtitle) = root
-        .pointer("/message/body/subtitle/subtitle_body")
-        .and_then(Value::as_str)
-    else {
-        return Ok(None);
-    };
-    let lines = parse_mxm_subtitles(subtitle);
-    Ok(usable(&lines).then_some(lines))
-}
-
-const MXM_BASE: &str = "https://apic.musixmatch.com/ws/1.1";
-const MXM_FALLBACK_SECRET: &str = "f09016176ba43a1cfd1031fbd6b3d26c";
-const MXM_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-fn mxm_secret() -> String {
-    let cache = MXM_SECRET_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Some(secret) = cache.lock().ok().and_then(|cached| cached.clone()) {
-        return secret;
-    }
-    let secret = {
-        let scrape = || -> Option<String> {
-            let page = get(http()
-                .ok()?
-                .get("https://www.musixmatch.com/search")
-                .header(reqwest::header::USER_AGENT, MXM_AGENT)
-                .header(reqwest::header::COOKIE, "mxm_bab=AB"))
-            .ok()??;
-            let script = page
-                .split("/_next/static/chunks/pages/_app-")
-                .nth(1)?
-                .split('"')
-                .next()?;
-            let js = get(http()
-                .ok()?
-                .get(format!(
-                    "https://www.musixmatch.com/_next/static/chunks/pages/_app-{script}"
-                ))
-                .header(reqwest::header::USER_AGENT, MXM_AGENT)
-                .header(reqwest::header::COOKIE, "mxm_bab=AB"))
-            .ok()??;
-            let encoded = js.split("from(\"").nth(1)?.split("\".split").next()?;
-            let decoded = base64::Engine::decode(
-                &base64::engine::general_purpose::STANDARD,
-                encoded.chars().rev().collect::<String>(),
-            )
-            .ok()?;
-            String::from_utf8(decoded).ok().filter(|s| !s.is_empty())
-        };
-        scrape().unwrap_or_else(|| MXM_FALLBACK_SECRET.to_owned())
-    };
-    if let Ok(mut cached) = cache.lock() {
-        *cached = Some(secret.clone());
-    }
-    secret
-}
-
-fn mxm_token() -> Result<Option<String>> {
-    let cache = MXM_TOKEN_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Some(token) = cache
-        .lock()
-        .map_err(|_| anyhow!("Musixmatch token cache unavailable"))?
-        .clone()
-    {
-        return Ok(Some(token));
-    }
-    static GUID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let guid = GUID.get_or_init(|| format!("{:032x}", rand::random::<u128>()));
-    let url = mxm_signed_url("token.get", &[("guid", guid)])?;
-    let Some(body) = get(http()?
-        .get(url)
-        .header(reqwest::header::USER_AGENT, MXM_AGENT))?
-    else {
-        return Ok(None);
-    };
-    let root: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    let token = root
-        .pointer("/message/body/user_token")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    *cache
-        .lock()
-        .map_err(|_| anyhow!("Musixmatch token cache unavailable"))? = token.clone();
-    Ok(token)
-}
-
-fn mxm_signed_url(endpoint: &str, params: &[(&str, &str)]) -> Result<reqwest::Url> {
-    let mut url = reqwest::Url::parse(&format!("{MXM_BASE}/{endpoint}"))?;
-    url.query_pairs_mut()
-        .append_pair("app_id", "mobile-app-v1.0")
-        .append_pair("format", "json");
-    for (key, value) in params {
-        url.query_pairs_mut().append_pair(key, value);
-    }
-    if endpoint != "token.get" {
-        let token = mxm_token()?.ok_or_else(|| anyhow!("Musixmatch token unavailable"))?;
-        url.query_pairs_mut().append_pair("usertoken", &token);
-    }
-    mxm_sign(&mut url)?;
-    Ok(url)
-}
-
-fn mxm_request_with_refresh(url: reqwest::Url) -> Result<Option<String>> {
-    let first = get(http()?
-        .get(url.clone())
-        .header(reqwest::header::USER_AGENT, MXM_AGENT));
-    match first {
-        Ok(Some(body)) if mxm_unauthorized(&body) => {}
-        Err(error)
-            if error.to_string().contains("HTTP 401") || error.to_string().contains("HTTP 402") => {
-        }
-        Ok(response) => return Ok(response),
-        Err(error) => return Err(error),
-    }
-    invalidate_mxm_auth()?;
-    let Some(token) = mxm_token()? else {
-        return Ok(None);
-    };
-    let mut refreshed = url;
-    let pairs = refreshed
-        .query_pairs()
-        .filter(|(key, _)| key != "signature" && key != "signature_protocol" && key != "usertoken")
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect::<Vec<_>>();
-    refreshed.query_pairs_mut().clear();
-    for (key, value) in pairs {
-        refreshed.query_pairs_mut().append_pair(&key, &value);
-    }
-    refreshed.query_pairs_mut().append_pair("usertoken", &token);
-    mxm_sign(&mut refreshed)?;
-    get(http()?
-        .get(refreshed)
-        .header(reqwest::header::USER_AGENT, MXM_AGENT))
-}
-
-static MXM_TOKEN_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
-    std::sync::OnceLock::new();
-static MXM_SECRET_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
-    std::sync::OnceLock::new();
-
-fn invalidate_mxm_auth() -> Result<()> {
-    for cache in [MXM_TOKEN_CACHE.get(), MXM_SECRET_CACHE.get()]
-        .into_iter()
-        .flatten()
-    {
-        *cache
-            .lock()
-            .map_err(|_| anyhow!("Musixmatch authentication cache unavailable"))? = None;
-    }
-    Ok(())
-}
-
-fn mxm_sign(url: &mut reqwest::Url) -> Result<()> {
-    let normalized = url.as_str().replace("%20", "+").replace(' ', "+");
-    let signature = mxm_signature(&normalized, &mxm_secret(), &utc_yyyymmdd())?;
-    url.query_pairs_mut()
-        .append_pair("signature", &signature)
-        .append_pair("signature_protocol", "sha256");
-    Ok(())
-}
-
-fn mxm_signature(url: &str, secret: &str, date: &str) -> Result<String> {
-    let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret.as_bytes())
-        .map_err(|_| anyhow!("Musixmatch signing unavailable"))?;
-    mac.update(format!("{url}{date}").as_bytes());
-    Ok(base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        mac.finalize().into_bytes(),
-    ))
-}
-
-fn mxm_unauthorized(body: &str) -> bool {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| {
-            v.pointer("/message/header/status_code")
-                .and_then(Value::as_i64)
-        })
-        .is_some_and(|code| code == 401 || code == 402)
-}
-
-fn parse_mxm_richsync(raw: &str) -> Vec<LyricLine> {
-    let Ok(rows) = serde_json::from_str::<Vec<Value>>(raw) else {
-        return vec![];
-    };
-    rows.iter()
-        .filter_map(|row| {
-            let start = row["ts"].as_f64()?;
-            let end = row["te"].as_f64().unwrap_or(start).max(start);
-            let fragments = row["l"].as_array().into_iter().flatten();
-            let mut words: Vec<TimedWord> = Vec::new();
-            let mut previous_space = false;
-            for (index, fragment) in fragments.enumerate() {
-                let text = fragment["c"].as_str()?.to_owned();
-                let at = start + fragment["o"].as_f64()?;
-                let next = row["l"]
-                    .as_array()?
-                    .get(index + 1)
-                    .and_then(|v| v["o"].as_f64())
-                    .map(|o| start + o)
-                    .unwrap_or(end);
-                let run_end = next.max(at).min(end);
-                if text.trim().is_empty() {
-                    if let Some(last) = words.last_mut() {
-                        last.end = run_end;
-                    }
-                    previous_space = true;
-                    continue;
-                }
-                if words.is_empty()
-                    || previous_space
-                    || text.chars().next().is_some_and(char::is_whitespace)
-                {
-                    words.push(TimedWord {
-                        start: at,
-                        end: run_end,
-                        text: text.trim().to_owned(),
-                    });
-                } else if let Some(last) = words.last_mut() {
-                    last.text.push_str(text.trim());
-                    last.end = run_end;
-                }
-                previous_space = text.chars().last().is_some_and(char::is_whitespace);
-            }
-            let text = row["x"].as_str().unwrap_or("").trim().to_owned();
-            let text = if text.is_empty() {
-                words
-                    .iter()
-                    .map(|w| w.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                text
-            };
-            (!text.is_empty()).then_some(LyricLine {
-                time: start,
-                text,
-                words,
-                background: None,
-            })
-        })
-        .collect()
-}
-
-fn parse_mxm_subtitles(raw: &str) -> Vec<LyricLine> {
-    serde_json::from_str::<Vec<Value>>(raw)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|row| {
-            let text = row["text"].as_str()?.trim();
-            let time = row.pointer("/time/total")?.as_f64()?;
-            (!text.is_empty() && time.is_finite() && time >= 0.0).then(|| LyricLine {
-                time,
-                text: text.to_owned(),
-                words: vec![],
-                background: None,
-            })
-        })
-        .collect()
-}
-
-fn utc_yyyymmdd() -> String {
-    let days = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        / 86_400;
-    civil_date(days as i64)
-}
-
-fn civil_date(days: i64) -> String {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    format!("{year:04}{month:02}{day:02}")
-}
-
-fn paxsenix_apple(track: &Track) -> Result<Option<Vec<LyricLine>>> {
-    let page = get(http()?.get("https://music.apple.com/us/new"))?.unwrap_or_default();
-    let Some(script) = page
-        .split("/assets/index~")
-        .nth(1)
-        .and_then(|tail| tail.split('"').next())
-    else {
-        return Ok(None);
-    };
-    let script_url = format!("https://music.apple.com/assets/index~{script}");
-    let bundle = get(http()?.get(script_url))?.unwrap_or_default();
-    let Some(token) = bundle.match_indices("eyJ").find_map(|(i, _)| {
-        let s = &bundle[i..];
-        let token = s
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'))
-            .next()?;
-        (token.matches('.').count() == 2).then_some(token)
-    }) else {
-        return Ok(None);
-    };
-    let mut search = reqwest::Url::parse("https://amp-api.music.apple.com/v1/catalog/us/search")?;
-    search
-        .query_pairs_mut()
-        .append_pair("term", &format!("{} {}", track.title, track.artist))
-        .append_pair("types", "songs")
-        .append_pair("limit", "10")
-        .append_pair("l", "en-US");
-    let Some(body) = get(http()?
-        .get(search)
-        .bearer_auth(token)
-        .header("Origin", "https://music.apple.com")
-        .header("Referer", "https://music.apple.com/"))?
-    else {
-        return Ok(None);
-    };
-    let root: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    let songs = root
-        .pointer("/results/songs/data")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten();
-    let title = normalize(&track.title);
-    let artist = normalize(&track.artist);
-    let best = songs
-        .filter(|s| {
-            let attrs = &s["attributes"];
-            normalize(attrs["name"].as_str().unwrap_or("")) == title
-                && normalize(attrs["artistName"].as_str().unwrap_or("")).contains(&artist)
-                && (!track.duration.is_finite()
-                    || track.duration <= 0.0
-                    || attrs["durationInMillis"]
-                        .as_f64()
-                        .is_none_or(|d| (d / 1000.0 - track.duration).abs() <= 8.0))
-        })
-        .min_by(|a, b| {
-            let distance = |item: &Value| {
-                (item["attributes"]["durationInMillis"]
-                    .as_f64()
-                    .unwrap_or(track.duration)
-                    / 1000.0
-                    - track.duration)
-                    .abs()
-            };
-            distance(a).total_cmp(&distance(b))
-        });
-    let Some(id) = best.and_then(|s| s["id"].as_str()) else {
-        return Ok(None);
-    };
-    let mut url = reqwest::Url::parse("https://lyrics.paxsenix.org/apple-music/lyrics")?;
-    url.query_pairs_mut()
-        .append_pair("id", id)
-        .append_pair("ttml", "true");
-    let body = get(http()?.get(url))?;
-    Ok(body
-        .and_then(|raw| parse_provider(&raw))
-        .filter(|l| usable(l)))
 }
 
 fn youtube_captions(track: &Track) -> Result<Option<Vec<LyricLine>>> {
@@ -1906,7 +1141,7 @@ fn parse_lyrics_plus(raw: &str) -> Option<Vec<LyricLine>> {
         .or_else(|| parse_provider(raw))
 }
 
-// LyricsPlus emits millisecond `time`/`duration` rows and PaxSenix Apple
+// LyricsPlus emits millisecond `time`/`duration` rows and Apple-style
 // responses emit `content` rows with millisecond timestamps and timed syllables.
 fn parse_structured_timed(root: &Value) -> Option<Vec<LyricLine>> {
     fn find_rows(value: &Value) -> Option<&Vec<Value>> {
@@ -2496,7 +1731,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_upstream_structured_timing_and_musixmatch_payloads() {
+    fn parses_upstream_structured_timing_payloads() {
         let lyrics_plus = serde_json::json!({"type":"Syllable","lyrics":[{
             "time":1000,"duration":1800,"text":"Hello world",
             "syllabus":[{"time":1000,"duration":400,"text":"Hel"},{"time":1400,"duration":300,"text":"lo "},{"time":1700,"duration":500,"text":"world"}]
@@ -2511,144 +1746,24 @@ mod tests {
             ["Hello", "world"]
         );
         assert_eq!(lines[0].words[0].start, 1.0);
-        let paxsenix = serde_json::json!({"data":{"content":[{"timestamp":2000,"text":[
+        let content_rows = serde_json::json!({"data":{"content":[{"timestamp":2000,"text":[
             {"timestamp":2000,"endtime":2300,"text":"Good","part":false},
             {"timestamp":2400,"endtime":2800,"text":"morning","part":false}
         ]}]}});
-        let lines = parse_provider(&paxsenix.to_string()).unwrap();
+        let lines = parse_provider(&content_rows.to_string()).unwrap();
         assert_eq!(lines[0].words.len(), 2);
         assert_eq!(lines[0].words[1].start, 2.4);
-
-        let rich = parse_mxm_richsync(
-            r#"[{"ts":1.0,"te":2.2,"x":"Hello world","l":[{"c":"Hello ","o":0.0},{"c":"world","o":0.7}]}]"#,
-        );
-        assert_eq!(
-            rich[0]
-                .words
-                .iter()
-                .map(|word| word.text.as_str())
-                .collect::<Vec<_>>(),
-            ["Hello", "world"]
-        );
-        assert_eq!(rich[0].words[1].start, 1.7);
-        let subtitle = parse_mxm_subtitles(r#"[{"text":"fallback","time":{"total":3.25}}]"#);
-        assert_eq!(subtitle[0].time, 3.25);
         assert!(!usable(
             &parse_provider("Internal Server Error").unwrap_or_default()
         ));
     }
 
     #[test]
-    fn paxsenix_uses_spotify_search_id_and_best_recording_match() {
-        let track = Track {
-            title: "Song".into(),
-            artist: "Artist".into(),
-            duration: 180.0,
-            ..Default::default()
-        };
-        let search = paxsenix_search_url("spotify/search", &track.title, &track.artist).unwrap();
-        assert_eq!(search.path(), "/spotify/search");
-        assert_eq!(
-            search.query_pairs().find(|(key, _)| key == "q").unwrap().1,
-            "Song Artist"
-        );
-
-        let results = serde_json::json!({"tracks":[
-            {"id":"wrong-duration","name":"Song","artistName":"Artist","duration":210000},
-            {"id":"featured-match","name":"Song (feat. Guest)","artistName":"Artist","duration":181000},
-            {"id":"remix","name":"Song Remix","artistName":"Artist","duration":180000}
-        ]});
-        let best = paxsenix_best_candidate(&results, &track).unwrap();
-        assert_eq!(best.id, "featured-match");
-        let lyrics = paxsenix_lyrics_url("lyrics/spotify", &best.id).unwrap();
-        assert_eq!(lyrics.path(), "/lyrics/spotify");
-        assert_eq!(
-            lyrics.query_pairs().find(|(key, _)| key == "id").unwrap().1,
-            "featured-match"
-        );
-        assert!(paxsenix_best_candidate(
-            &serde_json::json!({"id":"bad","name":"Different","artistName":"Other"}),
-            &track
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn paxsenix_generic_fallback_selects_one_matching_document() {
-        let track = Track {
-            title: "Song".into(),
-            artist: "Artist".into(),
-            duration: 180.0,
-            ..Default::default()
-        };
-        let raw = serde_json::json!({"lyrics":[
-            {"title":"Song","artist":"Artist","duration":180,"lyrics":"[00:01.00]Wanted recording"},
-            {"title":"Song","artist":"Other Artist","duration":180,"lyrics":"[00:06.00]Wrong recording"}
-        ]}).to_string();
-        let lines = parse_paxsenix_lrcget(&raw, &track).unwrap();
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].text, "Wanted recording");
-        assert_eq!(lines[0].time, 1.0);
-
-        let mismatch = serde_json::json!({"lyrics":[
-            {"title":"Different","artist":"Other Artist","lyrics":"[00:01.00]Not this song"}
-        ]})
-        .to_string();
-        assert!(parse_paxsenix_lrcget(&mismatch, &track).is_none());
-    }
-
-    #[test]
-    fn paxsenix_key_errors_are_actionable_and_bearer_prefix_is_normalized() {
-        let error = paxsenix_key(None, true).unwrap_err().to_string();
-        assert!(error.contains("Configure a PaxSenix API key in Settings"));
-        assert!(paxsenix_key(None, false).unwrap().is_none());
-        assert_eq!(
-            paxsenix_key(Some("  Bearer secret-value  ".into()), true)
-                .unwrap()
-                .as_deref(),
-            Some("secret-value")
-        );
-        assert_eq!(
-            paxsenix_key(Some("bEaReR secret-value".into()), true)
-                .unwrap()
-                .as_deref(),
-            Some("secret-value")
-        );
-        assert!(!error.contains("secret"));
-        assert!(!error.contains("https://"));
-    }
-
-    #[test]
-    fn signature_date_and_bounded_body_regressions() {
-        let signature = mxm_signature("", "Jefe", "what do ya want for nothing?").unwrap();
-        let hex = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, signature)
-            .unwrap()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        assert_eq!(
-            hex,
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        assert_eq!(civil_date(0), "19700101");
-        assert_eq!(civil_date(10_956), "19991231");
-        assert_eq!(civil_date(11_016), "20000229");
-        assert_eq!(civil_date(11_017), "20000301");
+    fn bounded_body_regression() {
         assert!(read_bounded(std::io::Cursor::new(vec![0u8; 8])).is_ok());
         assert!(
             read_bounded(std::io::Cursor::new(vec![0u8; RESPONSE_LIMIT as usize + 1])).is_err()
         );
-    }
-
-    #[test]
-    fn musixmatch_refresh_invalidates_both_rotating_credentials() {
-        let token = MXM_TOKEN_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-        let secret = MXM_SECRET_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-        *token.lock().unwrap() = Some("expired-token".into());
-        *secret.lock().unwrap() = Some("expired-signing-secret".into());
-        invalidate_mxm_auth().unwrap();
-        assert!(token.lock().unwrap().is_none());
-        assert!(secret.lock().unwrap().is_none());
     }
 
     #[test]
@@ -2696,26 +1811,26 @@ mod tests {
                 "bini_lyrics",
                 "betterlyrics",
                 "betterlyrics_portato",
-                "paxsenix",
-                "paxsenix_spotify",
-                "paxsenix_musixmatch",
                 "lyrics_plus",
                 "unison",
                 "youtube_captions",
                 "youtube_music",
                 "kugou",
                 "lrclib",
-                "genius",
-                "musixmatch"
+                "genius"
             ]
         );
-        assert_eq!(PROVIDERS.len(), 15);
-        assert!(PROVIDERS
-            .iter()
-            .any(|p| p.id == "musixmatch" && p.key_id.is_none()));
-        assert!(!PROVIDERS
-            .iter()
-            .any(|p| matches!(p.id, "simpmusic" | "megalobiz")));
+        assert_eq!(PROVIDERS.len(), 11);
+        // Removed upstream in v1.10.1 after Musixmatch's legal notice; never offer them again.
+        assert!(!PROVIDERS.iter().any(|p| matches!(
+            p.id,
+            "simpmusic"
+                | "megalobiz"
+                | "musixmatch"
+                | "paxsenix"
+                | "paxsenix_spotify"
+                | "paxsenix_musixmatch"
+        )));
     }
 
     #[test]
@@ -2828,21 +1943,6 @@ mod tests {
         assert_eq!(lines[0].text, "Terdengar lirih bisikanmu");
         assert_eq!(lines[0].words.len(), 3);
         assert_eq!(lines[0].words[2].start, 2.0);
-    }
-
-    #[test]
-    #[ignore = "requires public Musixmatch endpoints; no account or user credentials"]
-    fn live_musixmatch_lookup() {
-        let lines = musixmatch(&Track {
-            title: "Get Lucky".into(),
-            artist: "Daft Punk".into(),
-            duration: 369.0,
-            ..Default::default()
-        })
-        .unwrap()
-        .expect("Musixmatch should return lyrics for this recording");
-        assert!(usable(&lines));
-        println!("Musixmatch returned {} lines", lines.len());
     }
 
     #[test]

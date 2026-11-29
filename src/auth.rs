@@ -1566,6 +1566,7 @@ pub fn is_sign_in_leftover(name: &str) -> bool {
 pub fn sweep_leftovers() {
     if let Some(dir) = crate::store::data_path().parent() {
         sweep_leftovers_in(dir);
+        crate::store::remove_retired_lyric_keys(dir);
     }
 }
 
