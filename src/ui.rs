@@ -194,8 +194,6 @@ enum Event {
     ),
     /// The saved session was checked at start-up; `true` with the error when YouTube retired it.
     Renewed(Result<(Account, bool), (bool, String)>),
-    LyricsKeys(u64, Result<Vec<(String, bool)>, String>),
-    LyricsKeySaved(u64, String, Result<bool, String>),
     AudioDevices(Result<Vec<(String, String)>, String>),
     Artwork(String, Result<(egui::ColorImage, egui::ColorImage), String>),
     Radio(u64, String, Result<Vec<Track>, String>),
@@ -325,16 +323,11 @@ pub struct YTDugem {
     channels: Vec<auth::Channel>,
     source: auth::Source,
     radio_request: u64,
-    lyric_keys: BTreeMap<String, bool>,
-    lyric_key_inputs: BTreeMap<String, String>,
-    lyric_keys_loaded: bool,
-    lyric_keys_busy: bool,
     audio_devices: Vec<(String, String)>,
     audio_devices_loading: bool,
     audio_devices_loaded: bool,
     /// The missing output device last warned about, so each track does not warn again.
     missing_device_warned: Option<String>,
-    lyric_keys_request: u64,
     last_poll: Instant,
     /// SponsorBlock non-music segments of the playing track.
     skipper: services::sponsorblock::Skipper,
@@ -662,15 +655,10 @@ impl YTDugem {
             channels: vec![],
             source: auth::Source::default(),
             radio_request: 0,
-            lyric_keys: BTreeMap::new(),
-            lyric_key_inputs: BTreeMap::new(),
-            lyric_keys_loaded: false,
-            lyric_keys_busy: false,
             audio_devices: vec![],
             audio_devices_loading: false,
             audio_devices_loaded: false,
             missing_device_warned: None,
-            lyric_keys_request: 0,
             last_poll: Instant::now(),
             skipper: Default::default(),
             now_origin: "Home".into(),
@@ -1425,30 +1413,6 @@ impl YTDugem {
         self.load_home();
         self.request_lyrics(self.lyrics_override.clone());
     }
-    fn load_lyrics_keys(&mut self) {
-        if self.lyric_keys_loaded || self.lyric_keys_busy {
-            return;
-        }
-        self.lyric_keys_busy = true;
-        self.lyric_keys_request += 1;
-        let request = self.lyric_keys_request;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let ids: Vec<String> = services::lyrics::PROVIDERS
-                .iter()
-                .filter_map(|provider| provider.key_id)
-                .map(str::to_owned)
-                .collect();
-            let result = ids
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .map(|id| services::lyrics::key_configured(&id).map(|configured| (id, configured)))
-                .collect::<anyhow::Result<Vec<_>>>()
-                .map_err(err);
-            let _ = tx.send(Event::LyricsKeys(request, result));
-        });
-    }
     fn load_audio_devices(&mut self) {
         if self.audio_devices_loading || self.audio_devices_loaded {
             return;
@@ -1459,22 +1423,6 @@ impl YTDugem {
             let _ = tx.send(Event::AudioDevices(
                 crate::player::audio_devices().map_err(err),
             ));
-        });
-    }
-    fn save_lyrics_key(&mut self, key: String) {
-        if self.lyric_keys_busy {
-            return;
-        }
-        self.lyric_keys_busy = true;
-        self.lyric_keys_request += 1;
-        let request = self.lyric_keys_request;
-        let value = self.lyric_key_inputs.get(&key).cloned().unwrap_or_default();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let result = services::lyrics::save_key(&key, &value)
-                .and_then(|()| services::lyrics::key_configured(&key))
-                .map_err(err);
-            let _ = tx.send(Event::LyricsKeySaved(request, key, result));
         });
     }
     fn previous(&mut self) {
@@ -2882,7 +2830,6 @@ impl YTDugem {
     }
 
     fn settings_body(&mut self, ui: &mut egui::Ui) {
-        self.load_lyrics_keys();
         self.load_audio_devices();
         ui.horizontal(|ui| {
             ui.label(heading("Settings", 26.0));
@@ -3235,12 +3182,7 @@ impl YTDugem {
         }
 
         // Lyrics
-        let rows = [
-            "Lyrics lookup",
-            "Translation language",
-            "Providers",
-            "API key",
-        ];
+        let rows = ["Lyrics lookup", "Translation language", "Providers"];
         if let Some(q) = group_query(&query, "Lyrics", &rows) {
             shown = true;
             settings_group(ui, "Lyrics", |ui| {
@@ -3308,9 +3250,6 @@ impl YTDugem {
                         },
                     );
                     self.lyrics_provider_list(ui);
-                }
-                if hit(&q, rows[3]) {
-                    self.lyrics_key_rows(ui);
                 }
             });
         }
@@ -3540,48 +3479,6 @@ impl YTDugem {
             self.lyrics_settings_changed(true);
         }
         ui.add_space(6.0);
-    }
-    fn lyrics_key_rows(&mut self, ui: &mut egui::Ui) {
-        let key_ids: std::collections::BTreeSet<&str> = services::lyrics::PROVIDERS
-            .iter()
-            .filter_map(|provider| provider.key_id)
-            .collect();
-        for key in key_ids {
-            let configured = self.lyric_keys.get(key).copied().unwrap_or(false);
-            setting_row(
-                ui,
-                &format!("{key} API key"),
-                if configured {
-                    "Saved, protected by Windows"
-                } else {
-                    "Not set; providers that need it are skipped"
-                },
-                |ui| {
-                    let input = self.lyric_key_inputs.entry(key.to_owned()).or_default();
-                    let label = if input.trim().is_empty() && configured {
-                        "Remove"
-                    } else {
-                        "Save"
-                    };
-                    let ready = !self.lyric_keys_busy && (configured || !input.trim().is_empty());
-                    if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
-                        self.save_lyrics_key(key.to_owned());
-                    }
-                    let input = self.lyric_key_inputs.entry(key.to_owned()).or_default();
-                    ui.add(
-                        egui::TextEdit::singleline(input)
-                            .margin(TEXT_MARGIN)
-                            .password(true)
-                            .hint_text(if configured {
-                                "Paste to replace"
-                            } else {
-                                "Paste key"
-                            })
-                            .desired_width(220.0),
-                    );
-                },
-            );
-        }
     }
     /// Ctrl+K: open the search palette, or close it if it is already open.
     fn toggle_palette(&mut self) {
@@ -4712,28 +4609,6 @@ impl YTDugem {
                     // Offline or YouTube unreachable: keep the session and check next time.
                     Err((false, _)) => {}
                 },
-                Event::LyricsKeys(id, r) if id == self.lyric_keys_request => {
-                    self.lyric_keys_busy = false;
-                    match r {
-                        Ok(keys) => {
-                            self.lyric_keys = keys.into_iter().collect();
-                            self.lyric_keys_loaded = true;
-                        }
-                        Err(e) => self.toast_error(e),
-                    }
-                }
-                Event::LyricsKeySaved(id, key, r) if id == self.lyric_keys_request => {
-                    self.lyric_keys_busy = false;
-                    match r {
-                        Ok(configured) => {
-                            self.lyric_keys.insert(key.clone(), configured);
-                            self.lyric_key_inputs.remove(&key);
-                            self.lyric_keys_loaded = true;
-                            self.lyrics_settings_changed(true);
-                        }
-                        Err(e) => self.toast_error(e),
-                    }
-                }
                 Event::AudioDevices(result) => {
                     self.audio_devices_loading = false;
                     self.audio_devices_loaded = true;

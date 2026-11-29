@@ -63,7 +63,6 @@ Use known tracks with accurate title, artist, album, and duration. For each prov
 3. Change enabled providers and order, restart, and confirm persistence. Disable all providers/global lookup and verify no new automatic request is made.
 4. Retry and switch tracks/providers quickly; an older result must not overwrite the newest request.
 5. Distinguish missing lyrics (normal miss) from service outage/rate limit (for example, HTTP 503/429). A fallback success does not prove an earlier provider worked.
-6. Enter any required API key only in the app's masked setup control. Do not use production secrets in test fixtures or persist them in the ordinary library file.
 
 Live service availability changes independently of parser tests. A failed live provider test must be reported even when every offline fixture passes.
 

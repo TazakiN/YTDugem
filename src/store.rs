@@ -248,16 +248,12 @@ pub fn lyrics_order_default() -> Vec<String> {
         "bini_lyrics",
         "betterlyrics",
         "betterlyrics_portato",
-        "paxsenix",
-        "paxsenix_spotify",
-        "paxsenix_musixmatch",
         "lyrics_plus",
         "unison",
         "youtube_captions",
         "youtube_music",
         "kugou",
         "lrclib",
-        "musixmatch",
         "genius",
     ]
     .map(str::to_owned)
@@ -270,94 +266,14 @@ fn lyrics_enabled_default() -> bool {
     true
 }
 
-const LYRIC_KEY_IDS: &[&str] = &["paxsenix", "musixmatch"];
-
-fn lyric_keys_path() -> Result<PathBuf> {
-    let dir = data_path()
-        .parent()
-        .context("Library data directory unavailable")?
-        .join("auth");
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+/// Deletes the provider key store (`auth/lyrics-keys.json`) that only the PaxSenix providers
+/// used. They were removed after Musixmatch's legal notice, as upstream did in v1.10.1, so the
+/// key has no use left; nothing can read it back. Run with the instance lock held.
+pub fn remove_retired_lyric_keys(data_dir: &Path) {
+    let auth = data_dir.join("auth");
+    for name in ["lyrics-keys.json", "lyrics-keys.tmp"] {
+        let _ = std::fs::remove_file(auth.join(name));
     }
-    Ok(dir.join("lyrics-keys.json"))
-}
-
-/// Read whether a protected lyrics-service key is configured without exposing it to the UI.
-pub fn key_configured(key_id: &str) -> Result<bool> {
-    let id = valid_key_id(key_id)?;
-    Ok(read_lyric_keys()?.get(id).is_some_and(|v| !v.is_empty()))
-}
-
-/// Save or remove a provider key. Windows uses DPAPI; Unix stores it in an owner-only file.
-pub fn save_key(key_id: &str, value: &str) -> Result<()> {
-    save_key_at(&lyric_keys_path()?, key_id, value)
-}
-
-fn save_key_at(path: &Path, key_id: &str, value: &str) -> Result<()> {
-    let id = valid_key_id(key_id)?;
-    if value.len() > 16 * 1024 || value.contains(['\r', '\n', '\0']) {
-        anyhow::bail!("Invalid provider key");
-    }
-    let mut keys = read_lyric_keys_at(path)?;
-    if value.trim().is_empty() {
-        keys.remove(id);
-    } else {
-        keys.insert(id.to_owned(), value.trim().to_owned());
-    }
-    let bytes = serde_json::to_vec(&keys)?;
-    #[cfg(windows)]
-    let bytes = crate::auth::dpapi(true, &bytes)?;
-    let temp = path.with_extension("tmp");
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&temp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&temp, path).context("Cannot commit provider key storage")
-}
-
-pub(crate) fn lyric_key(key_id: &str) -> Result<Option<String>> {
-    Ok(read_lyric_keys()?.remove(valid_key_id(key_id)?))
-}
-
-fn valid_key_id(key_id: &str) -> Result<&'static str> {
-    LYRIC_KEY_IDS
-        .iter()
-        .copied()
-        .find(|id| *id == key_id)
-        .context("Unknown lyrics provider key")
-}
-
-fn read_lyric_keys() -> Result<std::collections::HashMap<String, String>> {
-    read_lyric_keys_at(&lyric_keys_path()?)
-}
-
-fn read_lyric_keys_at(path: &Path) -> Result<std::collections::HashMap<String, String>> {
-    if !path.exists() {
-        return Ok(Default::default());
-    }
-    if std::fs::metadata(path)?.len() > 1024 * 1024 {
-        anyhow::bail!("Provider key storage is too large; original file preserved");
-    }
-    let bytes = std::fs::read(path).context("Cannot read provider key storage")?;
-    #[cfg(windows)]
-    let bytes = crate::auth::dpapi(false, &bytes).context("Cannot decrypt provider key storage")?;
-    let keys: std::collections::HashMap<String, String> = serde_json::from_slice(&bytes)
-        .context("Invalid provider key storage; original file preserved")?;
-    if keys.keys().any(|id| !LYRIC_KEY_IDS.contains(&id.as_str())) {
-        anyhow::bail!("Invalid provider key storage; original file preserved");
-    }
-    Ok(keys)
 }
 
 impl Default for Library {
@@ -505,8 +421,16 @@ impl Library {
         let bytes = std::fs::read(path).context("Cannot read library")?;
         let mut value: Self =
             serde_json::from_slice(&bytes).context("Invalid library; original file preserved")?;
-        // Enable sources first offered by this build once, like the desktop settings store.
+        // Forget sources this build no longer offers, then enable sources it offers for the
+        // first time once, like the desktop settings store.
         let offered = lyrics_order_default();
+        for ids in [
+            &mut value.lyrics_order,
+            &mut value.lyrics_sources,
+            &mut value.lyrics_sources_seen,
+        ] {
+            ids.retain(|id| offered.contains(id));
+        }
         for id in offered {
             if !value.lyrics_sources_seen.contains(&id) {
                 if !value.lyrics_sources.contains(&id) {
@@ -863,6 +787,27 @@ mod tests {
         let prior = Library::load(&path).unwrap();
         assert!(prior.lyrics_sources.contains(&"lrc_red".to_owned()));
         assert_eq!(prior.lyrics_sources_seen, lyrics_order_default());
+        // Sources removed from this build are dropped from saved settings.
+        std::fs::write(
+            &path,
+            r#"{"lyrics_order":["musixmatch","lrclib","paxsenix"],"lyrics_sources":["paxsenix_spotify","lrclib"],"lyrics_sources_seen":["paxsenix_musixmatch","lrclib"]}"#,
+        )
+        .unwrap();
+        let retired = Library::load(&path).unwrap();
+        let removed = [
+            "musixmatch",
+            "paxsenix",
+            "paxsenix_spotify",
+            "paxsenix_musixmatch",
+        ];
+        for ids in [
+            &retired.lyrics_order,
+            &retired.lyrics_sources,
+            &retired.lyrics_sources_seen,
+        ] {
+            assert!(!ids.iter().any(|id| removed.contains(&id.as_str())));
+        }
+        assert_eq!(retired.lyrics_order, ["lrclib"]);
         std::fs::remove_dir_all(dir).unwrap();
         let mut configured = old;
         configured.lyrics_enabled = false;
@@ -1030,46 +975,15 @@ mod tests {
     }
 
     #[test]
-    fn lyric_keys_are_private_and_corruption_is_not_overwritten() {
+    fn retired_lyric_key_store_is_deleted() {
         let dir = std::env::temp_dir().join(format!("bitchord-keys-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("lyrics-keys.json");
-        save_key_at(&path, "paxsenix", "secret-key-123").unwrap();
-        assert_eq!(
-            read_lyric_keys_at(&path).unwrap()["paxsenix"],
-            "secret-key-123"
-        );
-        #[cfg(windows)]
-        {
-            assert!(!std::fs::read(&path)
-                .unwrap()
-                .windows(14)
-                .any(|w| w == b"secret-key-123"));
-            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-            permissions.set_readonly(true);
-            std::fs::set_permissions(&path, permissions.clone()).unwrap();
-            let failed_commit = save_key_at(&path, "paxsenix", "replacement");
-            permissions.set_readonly(false);
-            std::fs::set_permissions(&path, permissions).unwrap();
-            assert!(failed_commit.is_err());
-            assert_eq!(
-                read_lyric_keys_at(&path).unwrap()["paxsenix"],
-                "secret-key-123"
-            );
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        save_key_at(&path, "paxsenix", "").unwrap();
-        assert!(!read_lyric_keys_at(&path).unwrap().contains_key("paxsenix"));
-        std::fs::write(&path, b"corrupt").unwrap();
-        assert!(save_key_at(&path, "paxsenix", "replacement").is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
+        std::fs::create_dir_all(dir.join("auth")).unwrap();
+        std::fs::write(dir.join("auth/lyrics-keys.json"), b"sealed").unwrap();
+        std::fs::write(dir.join("auth/session.json"), b"kept").unwrap();
+        remove_retired_lyric_keys(&dir);
+        assert!(!dir.join("auth/lyrics-keys.json").exists());
+        assert!(dir.join("auth/session.json").exists());
+        remove_retired_lyric_keys(&dir);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
