@@ -3777,6 +3777,11 @@ impl YTDugem {
         self.account_request += 1;
         self.sign_in = SignIn::default();
     }
+    /// Whether a click outside the sign-in dialog may close it: not while a sign-in runs, the
+    /// browser window waits, or imported accounts wait to be chosen. Cancel and Esc still close.
+    fn sign_in_closes_on_backdrop(&self) -> bool {
+        !(self.sign_in.busy || self.sign_in.in_window || self.sign_in.accounts.is_some())
+    }
     /// Starts one sign-in task; its outcome comes back as `Event::SignedIn`.
     fn start_sign_in(
         &mut self,
@@ -4230,7 +4235,9 @@ impl YTDugem {
                     });
                 });
             });
-        if close || modal.should_close() {
+        let backdrop = modal.backdrop_response.clicked();
+        let closing = modal.should_close() && !(backdrop && !self.sign_in_closes_on_backdrop());
+        if close || closing {
             self.dismiss_sign_in();
         }
     }
@@ -4353,13 +4360,15 @@ impl YTDugem {
                     });
                 });
             });
+        let backdrop = modal.backdrop_response.clicked();
+        let closing = modal.should_close() && !(backdrop && !self.sign_in_closes_on_backdrop());
         if let Some(i) = picked {
             self.pick_account(accounts[i].clone());
         } else if back {
             self.sign_in.accounts = None;
             self.sign_in.imported.clear();
             self.sign_in.err.clear();
-        } else if close || modal.should_close() {
+        } else if close || closing {
             self.dismiss_sign_in();
         }
     }
