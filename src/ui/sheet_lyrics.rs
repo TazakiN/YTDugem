@@ -739,9 +739,13 @@ impl YTDugem {
                         let hit = u.interact(
                             block,
                             u.scope_id().with(("lyric-line", i)),
-                            egui::Sense::click(),
+                            if synced {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            },
                         );
-                        if hit.hovered() {
+                        if synced && hit.hovered() {
                             u.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             u.painter().set(
                                 background,
@@ -768,7 +772,8 @@ impl YTDugem {
                 ctx.request_repaint();
             }
             self.active_lyric = active_idx;
-            if let Some(time) = seek_to {
+            let playing = self.player.is_active() && !self.loading;
+            if let Some(time) = seek_to.and_then(|t| line_seek(synced, playing, t)) {
                 let result = self.player.seek(time);
                 self.report(result);
             }
@@ -1201,6 +1206,12 @@ impl YTDugem {
     }
 }
 
+/// Where a click on a lyric line seeks to. Plain lyrics carry no times (every line is at 0), so
+/// a click there must not restart the song; nor does a click seek while nothing is playing.
+fn line_seek(synced: bool, playing: bool, time: f64) -> Option<f64> {
+    (synced && playing && time.is_finite() && time >= 0.0).then_some(time)
+}
+
 /// A row's opacity and blur radius. Plain lyrics and the sung row are sharp; synced rows
 /// fade and blur with their distance from `focus`, also while the list is scrolled by hand.
 fn line_falloff(synced: bool, active: bool, focus: Option<usize>, index: usize) -> (f32, f32) {
@@ -1518,6 +1529,19 @@ fn status_text(mode: LyricsMode, provider: &str, message: &str, prep: Prep, lang
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_seek_only_for_synced_lyrics_while_playing() {
+        assert_eq!(line_seek(true, true, 42.5), Some(42.5));
+        assert_eq!(
+            line_seek(true, true, 0.0),
+            Some(0.0),
+            "a synced first line may start at 0"
+        );
+        assert_eq!(line_seek(false, true, 0.0), None, "plain lyrics never seek");
+        assert_eq!(line_seek(true, false, 42.5), None, "nothing playing");
+        assert_eq!(line_seek(true, true, f64::NAN), None);
+    }
 
     fn hit() -> services::lyrics::Lyrics {
         services::lyrics::Lyrics {
