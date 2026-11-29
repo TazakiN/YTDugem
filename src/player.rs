@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -56,6 +59,36 @@ pub fn resolve_stream(source: &str) -> Option<Stream> {
         cache.push((id, stream.clone(), Instant::now()));
     }
     Some(stream)
+}
+
+/// Resolve `source` in the background, so choosing it soon after plays from the cache. One at a
+/// time, and a source is tried at most once a minute: a pointer sweeping down a list, or a track
+/// YouTube will not serve, must not turn into a stream of requests.
+pub fn warm_stream(source: &str) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static LAST: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
+    let Some(id) = video_id(source) else { return };
+    if cached_stream(&id).is_some() {
+        return;
+    }
+    {
+        let Ok(mut last) = LAST.lock() else { return };
+        if last
+            .as_ref()
+            .is_some_and(|(key, at)| *key == id && at.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        if BUSY.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        *last = Some((id, Instant::now()));
+    }
+    let source = source.to_owned();
+    thread::spawn(move || {
+        let _ = resolve_stream(&source);
+        BUSY.store(false, Ordering::Release);
+    });
 }
 
 /// Drop a cached stream that turned out not to play, so the next try resolves it afresh.
@@ -1376,6 +1409,21 @@ mod tests {
         );
         assert_eq!(video_id("https://music.youtube.com/watch?v=short"), None);
         assert_eq!(video_id(r"C:\Music\song.mp3"), None);
+    }
+
+    #[test]
+    #[ignore = "requires internet access to YouTube Music"]
+    fn a_warmed_track_resolves_from_the_cache() {
+        let source = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+        super::warm_stream(source);
+        let until = Instant::now() + Duration::from_secs(20);
+        while super::cached_stream("dQw4w9WgXcQ").is_none() {
+            assert!(Instant::now() < until, "warming never cached the stream");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let started = Instant::now();
+        assert!(resolve_stream(source).is_some());
+        assert!(started.elapsed() < Duration::from_millis(5));
     }
 
     #[test]

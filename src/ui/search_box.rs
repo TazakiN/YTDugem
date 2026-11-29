@@ -506,6 +506,9 @@ fn preview_panel(
                 }
                 TopResult::Song(t) => draw_cover(ui, t, art, None),
             });
+        if let TopResult::Song(t) = top {
+            warm_on_hover(ui, &response, t);
+        }
         let button = Rect::from_min_size(
             Pos2::new(rect.right() - 100.0, rect.center().y - 20.0),
             Vec2::new(92.0, 40.0),
@@ -533,6 +536,7 @@ fn preview_panel(
                     preview_row(ui, width, PREVIEW_ROW, &t.title, &t.artist, |ui, art| {
                         draw_cover(ui, t, art, None)
                     });
+                warm_on_hover(ui, &response, t);
                 ui.painter().text(
                     Pos2::new(rect.right() - 12.0, rect.center().y),
                     egui::Align2::RIGHT_CENTER,

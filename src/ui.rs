@@ -5297,6 +5297,7 @@ impl YTDugem {
         if !ui.is_rect_visible(rect) {
             return response.clicked();
         }
+        warm_on_hover(ui, &response, track);
         let active = self
             .current
             .as_ref()
@@ -7556,6 +7557,24 @@ fn cover_uv(image: Vec2, target: Vec2) -> Rect {
 
 /// A list row's hover or now-playing tint. Liquid Glass rounds it concentric with the 8 px
 /// corners of the artwork inset in the row.
+/// How long the pointer rests on a song row before its stream is resolved ahead of the click.
+const WARM_DWELL: f32 = 0.15;
+
+/// Resolve a song row's stream while the pointer rests on it or presses it, so the click that
+/// follows plays from the cache instead of waiting on YouTube.
+fn warm_on_hover(ui: &egui::Ui, response: &egui::Response, track: &Track) {
+    if !response.hovered() || !track.source.starts_with("https://") {
+        return;
+    }
+    let still = ui.input(|i| i.pointer.time_since_last_movement());
+    if still >= WARM_DWELL || response.is_pointer_button_down_on() {
+        crate::player::warm_stream(&track.source);
+    } else {
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f32(WARM_DWELL - still));
+    }
+}
+
 fn row_highlight(ui: &egui::Ui, rect: Rect, classic_radius: f32, active: bool) {
     // white_alpha is perceptual: over the darker glass page, Classic's tint reads as a grey slab.
     let (radius, alpha) = match (glass(ui), active) {
