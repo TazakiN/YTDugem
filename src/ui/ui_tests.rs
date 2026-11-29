@@ -259,6 +259,18 @@ fn tabs_and_library_entries_navigate() {
 }
 
 #[test]
+fn load_failure_shows_retry_on_the_collection_page() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.page = Page::Collection;
+    app.collection = None;
+    app.collection_error = Some("offline".into());
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Retry");
+    assert!(h.query_by_label("Loading collection…").is_none());
+}
+
+#[test]
 fn ctrl_comma_opens_settings_and_slash_focuses_its_search() {
     let mut h = harness(app(), 1440.0, 900.0);
     h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Comma);

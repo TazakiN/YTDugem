@@ -270,6 +270,10 @@ pub struct YTDugem {
     artists: artist::Artists,
     collection: Option<Collection>,
     collection_request: u64,
+    /// The card a collection page was opened from, for Retry.
+    collection_item: Option<ShelfItem>,
+    /// Why the collection page could not load; shown in place of the spinner.
+    collection_error: Option<String>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     /// Short results (signed in, downloaded, errors) shown as toasts instead of page text.
@@ -370,6 +374,8 @@ pub struct YTDugem {
     account_playlists: Option<Vec<ShelfItem>>,
     account_playlists_request: u64,
     account_playlists_loading: bool,
+    /// Why the account's playlists could not be fetched (they are then `Some(vec![])`).
+    account_playlists_error: Option<String>,
     playlist_dialog: Option<PlaylistDialog>,
     /// A download awaiting confirmation before its file is deleted from disk.
     delete_download: Option<Track>,
@@ -604,6 +610,8 @@ impl YTDugem {
             artists: Default::default(),
             collection: None,
             collection_request: 0,
+            collection_item: None,
+            collection_error: None,
             tx,
             rx,
             // Top right, below the top bar so the account button stays clear.
@@ -683,6 +691,7 @@ impl YTDugem {
             account_playlists: None,
             account_playlists_request: 0,
             account_playlists_loading: false,
+            account_playlists_error: None,
             playlist_dialog: None,
             delete_download: None,
             playlist_busy: false,
@@ -908,11 +917,13 @@ impl YTDugem {
             if let Some(id) = item.browse_id {
                 self.open_artist(id);
             }
-        } else if let Some(id) = item.browse_id {
+        } else if let Some(id) = item.browse_id.clone() {
             self.collection_request += 1;
             let request = self.collection_request;
             self.busy = true;
             self.collection = None;
+            self.collection_item = Some(item.clone());
+            self.collection_error = None;
             self.navigate(Page::Collection);
             let tx = self.tx.clone();
             std::thread::spawn(move || {
@@ -1323,6 +1334,7 @@ impl YTDugem {
         self.account_playlists = None;
         self.account_playlists_request += 1;
         self.account_playlists_loading = false;
+        self.account_playlists_error = None;
         self.request += 1;
         self.home_request += 1;
         self.collection_request += 1;
@@ -1339,6 +1351,7 @@ impl YTDugem {
         self.explore.reset();
         self.artists.reset();
         self.collection = None;
+        self.collection_error = None;
         self.lyrics.clear();
         self.lyrics_provider.clear();
         self.lyrics_message.clear();
@@ -1745,6 +1758,7 @@ impl YTDugem {
         ui.label(heading("Downloaded", 20.0));
     }
     fn load_account_playlists(&mut self) {
+        self.account_playlists_error = None;
         self.account_playlists_request += 1;
         let request = self.account_playlists_request;
         if self.account.is_none() {
@@ -2176,6 +2190,14 @@ impl YTDugem {
         let Some(list) = self.account_playlists.clone() else {
             return;
         };
+        if let Some(e) = self.account_playlists_error.clone() {
+            ui.label("Could not load your YouTube playlists.");
+            ui.label(RichText::new(e).color(MUTED));
+            if ui.button("Retry").clicked() {
+                self.load_account_playlists();
+            }
+            return;
+        }
         if list.is_empty() {
             ui.label(RichText::new("No playlists in your library yet").color(MUTED));
             return;
@@ -2229,6 +2251,8 @@ impl YTDugem {
         let busy = self.playlist_busy;
         let signed_in = self.account.is_some();
         let account = self.account_playlists.clone();
+        let account_error = self.account_playlists_error.is_some();
+        let mut retry_account = false;
         let locals: Vec<(String, usize)> = self
             .library
             .playlists
@@ -2313,6 +2337,17 @@ impl YTDugem {
                                     .color(MUTED),
                             );
                         }
+                        if can_use_account && account_error {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Could not load your YouTube playlists.")
+                                    .size(12.5)
+                                    .color(MUTED),
+                            );
+                            if ui.small_button("Retry").clicked() {
+                                retry_account = true;
+                            }
+                        }
                         let items: Vec<(String, String, String)> = if can_use_account {
                             account
                                 .iter()
@@ -2329,7 +2364,7 @@ impl YTDugem {
                         if items.is_empty() && locals.is_empty() {
                             if can_use_account && account.is_none() {
                                 ui.spinner();
-                            } else {
+                            } else if !(can_use_account && account_error) {
                                 ui.label(
                                     RichText::new(if !signed_in {
                                         "No playlists on this computer yet. Sign in to see the ones on your account."
@@ -2485,6 +2520,9 @@ impl YTDugem {
             });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             act = DialogAct::Cancel;
+        }
+        if retry_account {
+            self.load_account_playlists();
         }
         match act {
             DialogAct::None => {}
@@ -4304,10 +4342,13 @@ impl YTDugem {
                 Event::AccountPlaylists(id, r) if id == self.account_playlists_request => {
                     self.account_playlists_loading = false;
                     match r {
-                        Ok(list) => self.account_playlists = Some(list),
+                        Ok(list) => {
+                            self.account_playlists = Some(list);
+                            self.account_playlists_error = None;
+                        }
                         Err(e) => {
                             self.account_playlists = Some(vec![]);
-                            self.toast_error(e);
+                            self.account_playlists_error = Some(e);
                         }
                     }
                 }
@@ -4483,6 +4524,8 @@ impl YTDugem {
                                 self.collection = Some(c);
                             }
                         }
+                        // The page itself failed: say so there, with Retry, instead of spinning.
+                        Err(e) if self.collection.is_none() => self.collection_error = Some(e),
                         Err(e) => self.toast_error(e),
                     }
                 }
@@ -5515,6 +5558,14 @@ impl YTDugem {
                     .clicked()
             {
                 self.more_collection();
+            }
+        } else if let Some(e) = self.collection_error.clone() {
+            ui.label("Could not load this page. Check your connection or account.");
+            ui.label(RichText::new(e).color(MUTED));
+            if ui.button("Retry").clicked() {
+                if let Some(item) = self.collection_item.clone() {
+                    self.open_item(item);
+                }
             }
         } else {
             ui.spinner();
@@ -7943,6 +7994,38 @@ mod stale_result_tests {
             .collect();
         assert_eq!(due[..MAX_STICKY_ERRORS], [Some(true); MAX_STICKY_ERRORS]);
         assert_eq!(due[MAX_STICKY_ERRORS..], [Some(false), Some(false)]);
+    }
+
+    #[test]
+    fn load_failure_of_a_collection_is_kept_for_its_page() {
+        let mut app = app();
+        app.collection_request = 1;
+        app.collection = None;
+        app.busy = true;
+        deliver(&mut app, Event::Collection(1, Err("offline".into())));
+        assert_eq!(app.collection_error, Some("offline".into()));
+        assert!(!app.busy);
+        assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn load_failure_of_a_stale_collection_is_ignored() {
+        let mut app = app();
+        app.collection_request = 2;
+        deliver(&mut app, Event::Collection(1, Err("offline".into())));
+        assert!(app.collection_error.is_none());
+    }
+
+    #[test]
+    fn load_failure_of_account_playlists_is_not_an_empty_library() {
+        let mut app = app();
+        app.account_playlists_request = 1;
+        app.account_playlists_loading = true;
+        deliver(&mut app, Event::AccountPlaylists(1, Err("expired".into())));
+        // Still `Some`, so nothing refetches every frame.
+        assert!(app.account_playlists.as_ref().is_some_and(Vec::is_empty));
+        assert_eq!(app.account_playlists_error, Some("expired".into()));
+        assert!(!app.account_playlists_loading);
     }
 
     #[test]
