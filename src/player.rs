@@ -431,15 +431,7 @@ impl Player {
             (dir.join("mpv.sock"), Some(dir))
         };
         #[cfg(windows)]
-        let ipc_path = {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            format!(
-                r"\\.\pipe\bitchord-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            )
-        };
+        let ipc_path = pipe_name();
         #[cfg(unix)]
         let ipc_arg = ipc_path.to_string_lossy().into_owned();
         #[cfg(windows)]
@@ -473,42 +465,22 @@ impl Player {
             );
         }
 
-        let mpv = std::env::var_os("BITCHORD_MPV").unwrap_or_else(|| "mpv".into());
-        let mut cmd = Command::new(mpv);
+        // Exclusive output stays a launch option: it is not known to take effect when set on an
+        // mpv that is already running.
         #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
+        if let (Some(stream), false) = (&stream, audio.wasapi_exclusive && !force_null_output) {
+            if let Some(spare) = take_spare(force_null_output) {
+                return self.play_on_spare(spare, stream, volume, speed, &audio, force_null_output);
+            }
         }
-        cmd.args([
-            "--no-config",
-            "--no-terminal",
-            "--no-video",
-            "--really-quiet",
-        ])
-        .arg("--network-timeout=20")
-        // mpv buffers up to 150 MiB ahead and keeps 50 MiB behind by default, which holds a
-        // whole long stream in memory; half an hour ahead and several minutes back is plenty.
-        .args(["--demuxer-max-bytes=32MiB", "--demuxer-max-back-bytes=8MiB"])
-        .arg(format!("--input-ipc-server={ipc_arg}"))
-        .arg(format!("--volume={volume}"))
-        .arg(format!("--speed={speed}"));
+
+        let mut cmd = mpv_command();
+        cmd.arg(format!("--input-ipc-server={ipc_arg}"))
+            .arg(format!("--volume={volume}"))
+            .arg(format!("--speed={speed}"));
         if !force_null_output && !audio.output_device.is_empty() {
             cmd.arg(format!("--audio-device={}", audio.output_device));
         }
-        // Each built-in Lua script runs its own interpreter, about 11 MiB together, and none of
-        // them is used without a window. These options need a recent mpv, which only the
-        // bundled Windows build guarantees; `ytdl_hook` stays for the yt-dlp fallback.
-        #[cfg(windows)]
-        cmd.args([
-            "--osc=no",
-            "--load-stats-overlay=no",
-            "--load-console=no",
-            "--load-auto-profiles=no",
-            "--load-select=no",
-            "--load-positioning=no",
-            "--load-commands=no",
-        ]);
         #[cfg(windows)]
         if !force_null_output && audio.wasapi_exclusive {
             cmd.arg("--audio-exclusive=yes");
@@ -567,51 +539,11 @@ impl Player {
                     .map(|commands| (events, commands))
             });
             #[cfg(windows)]
-            let connected = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&ipc_path)
-                .and_then(|events| {
-                    // A blocking read on a duplicated Windows handle can block writes too.
-                    // Separate IPC clients keep controls responsive while events are read.
-                    loop {
-                        match OpenOptions::new().read(true).write(true).open(&ipc_path) {
-                            Ok(commands) => return Ok((events, commands)),
-                            // Keep the first client connected while mpv creates another pipe instance.
-                            Err(_) if Instant::now() < deadline => {
-                                thread::sleep(Duration::from_millis(10))
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                });
+            let connected = open_pipe(&ipc_path, deadline);
             match connected {
-                Ok((mut reader, commands)) => {
-                    for (i, property) in [
-                        "time-pos",
-                        "duration",
-                        "pause",
-                        "audio-out-params",
-                        "current-ao",
-                        "volume",
-                        "speed",
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        serde_json::to_writer(
-                            &mut reader,
-                            &json!({"command":["observe_property",i+1,property]}),
-                        )?;
-                        reader.write_all(b"\n")?;
-                    }
-                    let (tx, rx) = mpsc::channel();
-                    let event_tx = tx.clone();
-                    thread::spawn(move || read_events(reader, event_tx));
-                    let (command_tx, command_rx) = mpsc::sync_channel(64);
-                    thread::spawn(move || run_commands(commands, command_rx, tx));
-                    self.commands = Some(command_tx);
-                    self.events = Some(rx);
+                Ok((events, commands)) => {
+                    self.attach(events, commands)?;
+                    start_spare();
                     return Ok(());
                 }
                 Err(e) if Instant::now() < deadline => {
@@ -630,6 +562,89 @@ impl Player {
                 }
             }
         }
+    }
+
+    /// Take over a connected mpv: watch the properties the status reads, and start the threads
+    /// that read its events and send it commands.
+    fn attach(
+        &mut self,
+        mut events: impl Read + Write + Send + 'static,
+        commands: impl Read + Write + Send + 'static,
+    ) -> Result<()> {
+        for (i, property) in [
+            "time-pos",
+            "duration",
+            "pause",
+            "audio-out-params",
+            "current-ao",
+            "volume",
+            "speed",
+        ]
+        .iter()
+        .enumerate()
+        {
+            serde_json::to_writer(
+                &mut events,
+                &json!({"command":["observe_property",i+1,property]}),
+            )?;
+            events.write_all(b"\n")?;
+        }
+        let (tx, rx) = mpsc::channel();
+        let event_tx = tx.clone();
+        thread::spawn(move || read_events(events, event_tx));
+        let (command_tx, command_rx) = mpsc::sync_channel(64);
+        thread::spawn(move || run_commands(commands, command_rx, tx));
+        self.commands = Some(command_tx);
+        self.events = Some(rx);
+        Ok(())
+    }
+
+    /// Play `stream` on the waiting spare mpv: the settings an mpv started for it would take
+    /// as options are set first, then the stream is loaded.
+    #[cfg(windows)]
+    fn play_on_spare(
+        &mut self,
+        spare: Spare,
+        stream: &Stream,
+        volume: f64,
+        speed: f64,
+        audio: &crate::store::AudioSettings,
+        force_null_output: bool,
+    ) -> Result<()> {
+        self.child = Some(spare.child);
+        if let Err(error) = self.attach(spare.events, spare.commands) {
+            self.stop();
+            return Err(error);
+        }
+        let mut setup = vec![
+            json!(["set_property", "volume", volume]),
+            json!(["set_property", "speed", speed]),
+        ];
+        if !force_null_output && !audio.output_device.is_empty() {
+            setup.push(json!(["set_property", "audio-device", audio.output_device]));
+        }
+        if let Some(filter) = audio_filter(audio) {
+            setup.push(json!(["af", "set", filter]));
+        }
+        // Appended one at a time: a header such as the User-Agent holds commas, which a whole
+        // list given at once would split on.
+        for (name, value) in &stream.headers {
+            setup.push(json!([
+                "change-list",
+                "http-header-fields",
+                "append",
+                format!("{name}: {value}")
+            ]));
+        }
+        setup.push(json!(["loadfile", stream.url]));
+        for command in setup {
+            if let Err(error) = self.command(command) {
+                self.stop();
+                return Err(error);
+            }
+        }
+        start_spare();
+        Ok(())
     }
 
     pub fn toggle(&mut self) -> Result<()> {
@@ -970,6 +985,191 @@ impl Drop for Player {
     }
 }
 
+/// mpv with the options every player here starts with, whatever it plays.
+fn mpv_command() -> Command {
+    let mpv = std::env::var_os("BITCHORD_MPV").unwrap_or_else(|| "mpv".into());
+    let mut cmd = Command::new(mpv);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.args([
+        "--no-config",
+        "--no-terminal",
+        "--no-video",
+        "--really-quiet",
+    ])
+    .arg("--network-timeout=20")
+    // mpv buffers up to 150 MiB ahead and keeps 50 MiB behind by default, which holds a
+    // whole long stream in memory; half an hour ahead and several minutes back is plenty.
+    .args(["--demuxer-max-bytes=32MiB", "--demuxer-max-back-bytes=8MiB"]);
+    // Each built-in Lua script runs its own interpreter, about 11 MiB together, and none of
+    // them is used without a window. These options need a recent mpv, which only the
+    // bundled Windows build guarantees; `ytdl_hook` stays for the yt-dlp fallback.
+    #[cfg(windows)]
+    cmd.args([
+        "--osc=no",
+        "--load-stats-overlay=no",
+        "--load-console=no",
+        "--load-auto-profiles=no",
+        "--load-select=no",
+        "--load-positioning=no",
+        "--load-commands=no",
+    ]);
+    cmd
+}
+
+/// A named pipe no other mpv of this process uses.
+#[cfg(windows)]
+fn pipe_name() -> String {
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        r"\\.\pipe\bitchord-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Two clients of mpv's command pipe: one for events, one for commands.
+#[cfg(windows)]
+fn open_pipe(path: &str, deadline: Instant) -> std::io::Result<(std::fs::File, std::fs::File)> {
+    let events = OpenOptions::new().read(true).write(true).open(path)?;
+    // A blocking read on a duplicated Windows handle can block writes too.
+    // Separate IPC clients keep controls responsive while events are read.
+    loop {
+        match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(commands) => return Ok((events, commands)),
+            // Keep the first client connected while mpv creates another pipe instance.
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// An mpv started before it is needed, with nothing to play and its pipe connected, so a
+/// stream does not wait for mpv to launch (about 0.1 s, several times that on a first launch
+/// that antivirus scans). `--idle=once` makes it quit after the one file it is given, as an mpv
+/// started on that file does.
+#[cfg(windows)]
+struct Spare {
+    child: Child,
+    events: std::fs::File,
+    commands: std::fs::File,
+    /// Started with `--ao=null` (`BITCHORD_AUDIO_OUTPUT=null`).
+    null_output: bool,
+}
+
+#[cfg(windows)]
+static SPARE: std::sync::Mutex<Option<Spare>> = std::sync::Mutex::new(None);
+
+/// Start a spare mpv in the background, unless one is waiting or starting already.
+pub fn start_spare() {
+    #[cfg(windows)]
+    {
+        static STARTING: AtomicBool = AtomicBool::new(false);
+        if SPARE.lock().map_or(true, |spare| spare.is_some())
+            || STARTING.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        thread::spawn(|| {
+            if let Ok(spare) = launch_spare() {
+                if let Ok(mut slot) = SPARE.lock() {
+                    slot.get_or_insert(spare);
+                }
+            }
+            STARTING.store(false, Ordering::Release);
+        });
+    }
+}
+
+/// The waiting spare, if it is still running and plays to the output asked for.
+#[cfg(windows)]
+fn take_spare(null_output: bool) -> Option<Spare> {
+    let mut spare = SPARE.lock().ok()?.take()?;
+    if spare.null_output == null_output && matches!(spare.child.try_wait(), Ok(None)) {
+        return Some(spare);
+    }
+    let _ = spare.child.kill();
+    let _ = spare.child.wait();
+    None
+}
+
+#[cfg(windows)]
+fn launch_spare() -> Result<Spare> {
+    let null_output = std::env::var("BITCHORD_AUDIO_OUTPUT").as_deref() == Ok("null");
+    let ipc_path = pipe_name();
+    let mut cmd = mpv_command();
+    cmd.args(["--idle=once", "--ytdl=no"])
+        .arg(format!("--input-ipc-server={ipc_path}"));
+    if null_output {
+        cmd.arg("--ao=null");
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    end_with_this_process(&child);
+    // Fresh Windows runtime binaries may be scanned by antivirus before startup.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match open_pipe(&ipc_path, deadline) {
+            Ok((events, commands)) => {
+                return Ok(Spare {
+                    child,
+                    events,
+                    commands,
+                    null_output,
+                })
+            }
+            Err(_) if Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("the spare mpv did not open its pipe: {error}");
+            }
+        }
+    }
+}
+
+/// Put `child` in a job that Windows ends when this process ends, however it ends: a spare
+/// that is never used would otherwise outlive the app, waiting for a file forever.
+#[cfg(windows)]
+fn end_with_this_process(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    // The job's handle is never closed: it closes as this process exits, ending the job.
+    static JOB: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return 0;
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        );
+        job as usize
+    });
+    if *JOB != 0 {
+        unsafe {
+            AssignProcessToJobObject(*JOB as _, child.as_raw_handle() as _);
+        }
+    }
+}
+
 fn valid_range(n: f64, min: f64, max: f64, name: &str) -> Result<f64> {
     if !n.is_finite() || !(min..=max).contains(&n) {
         bail!("{name} must be between {min} and {max}");
@@ -1268,6 +1468,57 @@ mod tests {
             s.position
         );
         p.stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires mpv"]
+    fn a_stream_plays_to_its_end_on_the_spare_mpv() {
+        std::env::set_var("BITCHORD_AUDIO_OUTPUT", "null");
+        let path = silent_wav("spare", 2);
+        let file = path.to_str().unwrap();
+        start_spare();
+        let until = Instant::now() + Duration::from_secs(15);
+        while SPARE.lock().unwrap().is_none() {
+            assert!(Instant::now() < until, "the spare mpv never became ready");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let stream = Stream {
+            url: file.into(),
+            headers: vec![("User-Agent".into(), "a, b".into())],
+        };
+        let mut p = Player::new();
+        let started = Instant::now();
+        p.load_prepared(file, Some(stream), 37.0, 1.5, &Default::default())
+            .unwrap();
+        let loaded = started.elapsed();
+        assert!(
+            SPARE.lock().unwrap().is_none(),
+            "the waiting spare was not used"
+        );
+        let mut seen = PlayerStatus::default();
+        let until = Instant::now() + Duration::from_secs(10);
+        while let Some(s) = p.poll() {
+            if let Some(error) = p.take_error() {
+                panic!("mpv rejected a command: {error}");
+            }
+            assert!(!s.errored, "the spare could not play the stream");
+            seen.position = seen.position.max(s.position);
+            if s.volume > 0.0 {
+                (seen.volume, seen.speed) = (s.volume, s.speed);
+            }
+            assert!(Instant::now() < until, "the stream never ended: {s:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        println!(
+            "loaded on the spare in {:.1} ms",
+            loaded.as_secs_f64() * 1e3
+        );
+        assert!(seen.position > 0.5, "it never played: {seen:?}");
+        assert_eq!((seen.volume, seen.speed), (37.0, 1.5));
+        // `--idle=once`: mpv quit after its one file, as a player started on it does.
+        assert!(!p.is_active());
         let _ = std::fs::remove_file(path);
     }
 
