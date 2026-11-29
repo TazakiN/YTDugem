@@ -2889,8 +2889,7 @@ impl YTDugem {
                             let (r, _) =
                                 ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
                             widgets::paint(ui.painter(), Icon::Search, r, MUTED);
-                            muted_hint(
-                                ui,
+                            ui.add(
                                 egui::TextEdit::singleline(&mut self.settings_query)
                                     .id(settings_search_id())
                                     .hint_text(RichText::new("Search settings").color(MUTED))
@@ -3687,8 +3686,7 @@ impl YTDugem {
                                 r.translate(Vec2::new(0.0, 2.0)),
                                 MUTED,
                             );
-                            let field = muted_hint(
-                                ui,
+                            let field = ui.add(
                                 egui::TextEdit::singleline(&mut self.palette_query)
                                     .id(egui::Id::unique("palette-input"))
                                     .hint_text(RichText::new("Search YouTube Music").size(18.0).color(MUTED))
@@ -4320,8 +4318,7 @@ impl YTDugem {
                     .max_height(96.0)
                     .id_salt("cookie-box")
                     .show(ui, |ui| {
-                        muted_hint(
-                            ui,
+                        ui.add(
                             egui::TextEdit::multiline(&mut self.sign_in.cookie)
                                 .password(true)
                                 .hint_text(RichText::new("Paste the Cookie header").color(MUTED))
@@ -7273,20 +7270,9 @@ fn artwork_at(url: &str, px: u32) -> String {
 /// large for buttons. The sides clear the 12 px corner radius, so text never touches the curve.
 const TEXT_MARGIN: egui::Margin = egui::Margin::symmetric(10, 2);
 
-/// Adds a text field whose hint text is muted. egui 0.37 colours every hint from the style (an
-/// explicit colour on the hint is overridden), and the style makes it white, as 0.31 did for
-/// hints that carried no colour of their own.
 /// The Settings page's search field, focused by `/`.
 fn settings_search_id() -> egui::Id {
     egui::Id::unique("settings_search")
-}
-
-fn muted_hint(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
-    ui.scope(|ui| {
-        ui.visuals_mut().weak_text_color = Some(MUTED);
-        ui.add(edit)
-    })
-    .inner
 }
 
 /// A text field that paints no background or outline of its own, with the egui 0.31 margin.
@@ -7315,8 +7301,8 @@ fn legacy_look(style: &mut egui::Style) {
     style.spacing.interact_size = Vec2::new(40.0, 18.0);
     style.spacing.scroll.kinetic.rubber_band = false;
     style.visuals.handle_shape = HandleShape::Circle;
-    // Hint text was drawn in the normal text colour, not the dimmer "weak" one.
-    style.visuals.weak_text_color = Some(WHITE);
+    // Placeholders are muted, as upstream's `DesktopSecondary`, so an empty field reads as empty.
+    style.visuals.weak_text_color = Some(MUTED);
     style.visuals.widgets = Widgets {
         noninteractive: widget(
             27,
@@ -7907,6 +7893,15 @@ mod font_baseline_tests {
         assert!(Arc::ptr_eq(&a.font_data["inter"], &b.font_data["inter"]));
         if let (Some(x), Some(y)) = (a.font_data.get("emoji"), b.font_data.get("emoji")) {
             assert!(Arc::ptr_eq(x, y));
+        }
+    }
+
+    #[test]
+    fn hint_text_is_muted_in_both_themes() {
+        for theme in [store::Theme::Classic, store::Theme::LiquidGlass] {
+            let ctx = egui::Context::default();
+            configure_style(&ctx, theme);
+            assert_eq!(ctx.global_style().visuals.weak_text_color(), MUTED);
         }
     }
 }
