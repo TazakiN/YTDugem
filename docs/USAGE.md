@@ -109,6 +109,7 @@ HTTP errors, geoblocks and rate limits can stop any individual source from worki
 |---|---|
 | Ctrl+F | Search |
 | Ctrl+L | Local import |
+| Ctrl+R / F5 | Reload the open page (Home, Explore, search, library, album/playlist, artist) |
 | Enter | Submit |
 | Ctrl+Enter | Play the first local, search or collection result |
 | Space | Play/pause (outside text fields) |

@@ -178,6 +178,8 @@ pub struct YTDugem {
     explore: explore::Explore,
     artists: artist::Artists,
     collection: Option<Collection>,
+    /// Browse id and params the open collection was fetched with, so Ctrl+R can fetch it again.
+    collection_source: Option<(String, Option<String>)>,
     collection_request: u64,
     tx: Sender<Event>,
     rx: Receiver<Event>,
@@ -437,6 +439,7 @@ impl YTDugem {
             explore: Default::default(),
             artists: Default::default(),
             collection: None,
+            collection_source: None,
             collection_request: 0,
             tx,
             rx,
@@ -648,18 +651,43 @@ impl YTDugem {
                 self.open_artist(id);
             }
         } else if let Some(id) = item.browse_id {
-            self.collection_request += 1;
-            let request = self.collection_request;
-            self.busy = true;
-            self.collection = None;
-            self.navigate(Page::Collection);
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(Event::Collection(
-                    request,
-                    services::collection(&id, item.params.as_deref()).map_err(err),
-                ));
-            });
+            self.load_collection(id, item.params);
+        }
+    }
+    fn load_collection(&mut self, id: String, params: Option<String>) {
+        self.collection_request += 1;
+        let request = self.collection_request;
+        self.busy = true;
+        self.collection = None;
+        self.collection_source = Some((id.clone(), params.clone()));
+        self.navigate(Page::Collection);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::Collection(
+                request,
+                services::collection(&id, params.as_deref()).map_err(err),
+            ));
+        });
+    }
+    /// Ctrl+R / F5: fetches the open page again. Pages kept only on this computer have nothing
+    /// to fetch.
+    fn reload_page(&mut self) {
+        match self.page.clone() {
+            Page::Home => self.load_home(),
+            Page::Explore => self.explore.reset(),
+            Page::Search if !self.submitted_query.is_empty() => {
+                self.query = self.submitted_query.clone();
+                self.search();
+            }
+            Page::Library => self.load_account_playlists(),
+            Page::Collection => {
+                if let Some((id, params)) = self.collection_source.clone() {
+                    self.load_collection(id, params);
+                }
+            }
+            Page::Artist(id) => self.load_artist(id),
+            Page::ArtistGrid(target) => self.reload_grid(target),
+            _ => {}
         }
     }
     fn more_collection(&mut self) {
@@ -5818,15 +5846,20 @@ impl eframe::App for YTDugem {
         let typing = ctx.egui_wants_keyboard_input();
         // While the palette is open it owns Escape (its modal closes on it).
         let palette_open = self.palette_open;
-        let (search, local, quit, escape, palette) = ctx.input_mut(|i| {
+        let (search, local, quit, escape, palette, reload) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::F),
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::L),
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::Q),
                 !palette_open && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::K),
+                i.consume_key(egui::Modifiers::CTRL, egui::Key::R)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
             )
         });
+        if reload {
+            self.reload_page();
+        }
         if palette {
             self.toggle_palette();
         }
