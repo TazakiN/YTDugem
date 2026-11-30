@@ -20,13 +20,19 @@ No JVM, no embedded browser, no web frontend.
 </div>
 
 <br />
-
+<!--
 <p align="center">
-  <img src="docs/images/home.jpg" alt="YTDugem Home: the top bar with Home, Explore and Library, Recents, Song mixes, and the floating player bar" width="90%" />
-</p>
+  <img src="docs/images/home.jpg" alt="YTDugem Home playing Sunny by Yorushika: the top bar with Home, Explore and Library, Recents, playlist shelves, and the floating player bar" width="90%" />
+</p>-->
 
 > [!NOTE]
 > YTDugem is a working rewrite, **not yet at feature parity** with upstream BitChord. Windows comes first, and Linux is kept working where practical. See [what has not been ported](#not-yet-ported).
+
+> **Author's note.** I really like [BitChord](https://github.com/BitChord), but I prefer to control the player from my laptop rather than from my phone. So I built YTDugem for my own use.
+>
+> YTDugem is a **vibe-coded app**. Part of the reason for this project was to see what Opus 5.5 can do (and didn't want to leave my subs tokens unused lol)
+>
+> — [TazakiN](https://github.com/TazakiN)
 
 ## Features
 
@@ -89,7 +95,7 @@ The [user guide](docs/USAGE.md#features) describes each feature in detail, inclu
     <td><img src="docs/images/artist.jpg" alt="Artist page with banner, Play, Shuffle and Mix buttons, and top songs" /></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>Search as you type</b></sub></td>
+    <td align="center"><sub><b>Search</b></sub></td>
     <td align="center"><sub><b>Artist pages</b></sub></td>
   </tr>
   <tr>
