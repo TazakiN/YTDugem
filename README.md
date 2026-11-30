@@ -22,7 +22,7 @@ No JVM, no embedded browser, no web frontend.
 <br />
 
 <p align="center">
-  <img src="docs/images/home.jpg" alt="YTDugem Home page with Quick picks and playlist shelves" width="90%" />
+  <img src="docs/images/home.jpg" alt="YTDugem Home: the top bar with Home, Explore and Library, Recents, Song mixes, and the floating player bar" width="90%" />
 </p>
 
 > [!NOTE]
@@ -35,31 +35,37 @@ No JVM, no embedded browser, no web frontend.
 <td width="50%" valign="top">
 
 🏠 **Home, Explore and search**<br />
-Real YouTube Music shelves, new releases, charts, moods & genres, and live search. Public browsing needs no account.
+Real YouTube Music shelves, Recents, new releases, charts, and moods & genres. Search suggests as you type and previews the top result and songs. Public browsing needs no account.
 
 🎤 **Synced lyrics**<br />
-Line- and word-timed lyrics from fifteen providers, each one reorderable or switchable off. The panel shows which source answered.
+Line- and word-timed lyrics from eleven providers. Reorder them or turn them off, and switch sources for a song from the lyrics panel.
 
 👤 **Artist pages**<br />
 Banner, top songs, albums, singles, related artists and the biography. Click any artist name to open one.
 
 🎚️ **Sound you control**<br />
-Seven-band equalizer with presets, stereo balance, loudness normalization, skip silence, crossfade and 0.5–2× speed.
+Seven-band equalizer with presets, stereo balance, loudness normalization, skip silence, crossfade, 0.5–2× speed and output-device choice.
+
+📊 **Listening stats**<br />
+Top songs, artists and albums, listening by hour and day, and a yearly Wrapped card. Kept only on your computer.
 
 </td>
 <td width="50%" valign="top">
 
+🪟 **Clean desktop layout**<br />
+One top bar, centred pages, and a player bar floating over the page. Choose the **Classic** theme or translucent **Liquid Glass**.
+
 📚 **Your library, your way**<br />
-Liked songs, history, local playlists, a local-files library with drag-and-drop import, and M3U8/CSV export.
+Liked songs, history, local playlists, and local files with drag-and-drop import. Playlists import and export as M3U8 or CSV.
 
 🔐 **Optional Google sign-in**<br />
-Personalized Home, account playlists, likes and ratings. Sessions are encrypted with Windows DPAPI.
+Personalized Home, account playlists, likes and ratings. Saved sessions are encrypted with Windows DPAPI.
 
-🪟 **Desktop native**<br />
-Mini player (<kbd>Ctrl</kbd>+<kbd>M</kbd>), Windows media controls, tray playback, keyboard shortcuts and in-place updates.
+🎮 **Discord, media keys and tray**<br />
+Opt-in Discord Rich Presence through the local Discord app, Windows media controls, and playback from the tray.
 
-⬇️ **Downloads and SponsorBlock**<br />
-Save audio with embedded metadata. Optionally skip the talking parts of music videos (off by default).
+⬇️ **Downloads, SponsorBlock and updates**<br />
+Save audio with embedded metadata, optionally skip the talking parts of music videos, and update in place with a checked download.
 
 </td>
 </tr>
@@ -72,29 +78,34 @@ The [user guide](docs/USAGE.md#features) describes each feature in detail, inclu
 <table>
   <tr>
     <td width="50%"><img src="docs/images/lyrics.jpg" alt="Full-screen player with word-synced lyrics" /></td>
-    <td width="50%"><img src="docs/images/now-playing.jpg" alt="Full-screen player with artwork, seek bar and volume" /></td>
+    <td width="50%"><img src="docs/images/now-playing.jpg" alt="Full-screen player with artwork, current lyric line, seek bar and volume" /></td>
   </tr>
   <tr>
     <td align="center"><sub><b>Word-synced lyrics</b></sub></td>
     <td align="center"><sub><b>Full-screen player</b></sub></td>
   </tr>
   <tr>
+    <td><img src="docs/images/search.jpg" alt="Search box with suggestions, a top-result artist and song previews" /></td>
     <td><img src="docs/images/artist.jpg" alt="Artist page with banner, Play, Shuffle and Mix buttons, and top songs" /></td>
-    <td><img src="docs/images/explore.jpg" alt="Explore page with new releases and trending shelves" /></td>
   </tr>
   <tr>
+    <td align="center"><sub><b>Search as you type</b></sub></td>
     <td align="center"><sub><b>Artist pages</b></sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/explore.jpg" alt="Explore page with new releases, charts, moods and trending shelves" /></td>
+    <td><img src="docs/images/liquid-glass.jpg" alt="Home in the Liquid Glass theme, tinted by the playing song's artwork" /></td>
+  </tr>
+  <tr>
     <td align="center"><sub><b>Explore</b></sub></td>
-  </tr>
-  <tr>
-    <td><img src="docs/images/equalizer.jpg" alt="Settings with the seven-band equalizer on the Acoustic preset" /></td>
-    <td align="center"><img src="docs/images/mini-player.png" alt="Always-on-top mini player" width="80%" /></td>
-  </tr>
-  <tr>
-    <td align="center"><sub><b>Equalizer and audio settings</b></sub></td>
-    <td align="center"><sub><b>Mini player</b></sub></td>
+    <td align="center"><sub><b>Liquid Glass theme</b></sub></td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="docs/images/equalizer.jpg" alt="Settings with the seven-band equalizer on the Acoustic preset, balance, loudness normalization and skip silence" width="70%" /><br />
+  <sub><b>Equalizer and audio settings</b></sub>
+</p>
 
 ## Download
 
@@ -103,7 +114,7 @@ The [user guide](docs/USAGE.md#features) describes each feature in detail, inclu
 | [**`YTDugem-windows-x86_64-setup.exe`**](https://github.com/TazakiN/YTDugem/releases/latest) | Most people. Installs for your user without admin rights and adds a Start menu entry. |
 | [`YTDugem-windows-x86_64.zip`](https://github.com/TazakiN/YTDugem/releases/latest) | Portable use. Extract the **whole** archive and run `YTDugem/YTDugem.exe`. |
 
-Both packages bundle everything YTDugem needs: **mpv, yt-dlp, FFmpeg/ffprobe and Deno** live in the `tools` folder beside the executable. You don't have to install anything or change `PATH`. Each release also has a `.sha256` file for checking the download.
+Both packages bundle everything YTDugem needs: **mpv, yt-dlp, FFmpeg/ffprobe and Deno** live in the `tools` folder beside the executable. You don't have to install anything or change `PATH`. Each release also has a `.sha256` file for checking the download, and the app offers new stable releases itself.
 
 > [!IMPORTANT]
 > The `.exe` on its own is not a portable app. Keep the `tools` folder beside `YTDugem.exe`.
@@ -115,9 +126,10 @@ Untested builds of every `main` commit are attached to the [CI runs](https://git
 | Keys | Action | Keys | Action |
 |---|---|---|---|
 | <kbd>Space</kbd> | Play / pause | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search |
-| <kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>→</kbd> | Previous / next | <kbd>Ctrl</kbd>+<kbd>L</kbd> | Import local files |
-| <kbd>F11</kbd> | Full-screen player | <kbd>Ctrl</kbd>+<kbd>M</kbd> | Mini player |
-| <kbd>L</kbd> / <kbd>Q</kbd> | Lyrics / queue (full-screen player) | <kbd>Ctrl</kbd>+<kbd>Q</kbd> | Quit |
+| <kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>→</kbd> | Previous / next | <kbd>Ctrl</kbd>+<kbd>K</kbd> | Command palette |
+| <kbd>F11</kbd> | Full-screen player | <kbd>Ctrl</kbd>+<kbd>L</kbd> | Import local files |
+| <kbd>L</kbd> / <kbd>Q</kbd> | Lyrics / queue (full-screen player) | <kbd>Ctrl</kbd>+<kbd>,</kbd> | Settings |
+| <kbd>Esc</kbd> | Close | <kbd>Ctrl</kbd>+<kbd>Q</kbd> | Quit |
 
 [All shortcuts](docs/USAGE.md#keyboard-shortcuts)
 
@@ -143,11 +155,12 @@ cargo xtask smoke     # test the extracted ZIP in a clean folder
 
 | Path | Contents |
 |---|---|
-| `src/ui.rs`, `src/ui/` | egui interface: pages, full-screen player, mini player, updater |
+| `src/ui.rs`, `src/ui/` | egui interface: pages, search, full-screen player, stats, Liquid Glass, updater |
 | `src/player.rs` | mpv process, IPC and playback controls |
-| `src/services.rs` | YouTube Music search and browse, lyrics, downloads, local import |
+| `src/services.rs`, `src/services/` | YouTube Music search and browse, lyrics, downloads, local import |
 | `src/auth.rs` | Browser sign-in and encrypted session storage |
-| `src/store.rs` | Library persistence, backups and locking |
+| `src/store.rs`, `src/stats.rs` | Library persistence, backups and locking; listening stats |
+| `src/integrations.rs`, `src/discord.rs`, `src/tray.rs` | Media controls, Discord Rich Presence, tray icon |
 | `src/runtime.rs` | Finding the bundled `tools` folder |
 | `xtask/` | `cargo xtask ci`, `package` and `smoke` |
 | `scripts/` | Packaging, installer and Windows smoke tests |
@@ -156,7 +169,7 @@ cargo xtask smoke     # test the extracted ZIP in a clean folder
 
 ## Not yet ported
 
-YTDugem does not have these upstream BitChord features yet: syncing local playlists to your account, brand-channel discovery, Spotify and other source modules, Last.fm and ListenBrainz, listen-together, canvas video, Automix, and the dynamic equalizer. Discord Rich Presence is shown as "coming soon". Android, TV, Wear OS and web targets are out of scope.
+YTDugem does not have these upstream BitChord features yet: syncing local playlists to your account, brand-channel discovery, Spotify and other source modules, Last.fm and ListenBrainz, listen-together, canvas video, Automix, and the dynamic equalizer. Android, TV, Wear OS and web targets are out of scope.
 
 Account playlist editing and ratings are unit tested against made-up fixtures but **still need verification with a real Google account**. The [user guide](docs/USAGE.md) tracks every gap.
 
