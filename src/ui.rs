@@ -938,6 +938,27 @@ impl YTDugem {
             });
         }
     }
+    /// Ctrl+R / F5: fetches the open page again. Pages kept only on this computer have nothing
+    /// to fetch.
+    fn reload_page(&mut self) {
+        match self.page.clone() {
+            Page::Home => self.load_home(),
+            Page::Explore => self.explore.reset(),
+            Page::Search if !self.submitted_query.is_empty() => {
+                self.query = self.submitted_query.clone();
+                self.search();
+            }
+            Page::Library => self.load_account_playlists(),
+            Page::Collection => {
+                if let Some(item) = self.collection_item.clone() {
+                    self.open_item(item);
+                }
+            }
+            Page::Artist(id) => self.load_artist(id),
+            Page::ArtistGrid(target) => self.reload_grid(target),
+            _ => {}
+        }
+    }
     fn more_collection(&mut self) {
         if self.busy {
             return;
@@ -6295,7 +6316,7 @@ impl YTDugem {
         let escape_taken = self.dialog_open()
             || egui::Popup::is_any_open(ctx)
             || ctx.memory(|m| m.has_focus(search_box::input_id()));
-        let (search, local, quit, escape, palette, settings) = ctx.input_mut(|i| {
+        let (search, local, quit, escape, palette, settings, reload) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::F),
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::L),
@@ -6303,8 +6324,14 @@ impl YTDugem {
                 !escape_taken && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::K),
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::Comma),
+                !blocked
+                    && (i.consume_key(egui::Modifiers::CTRL, egui::Key::R)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::F5)),
             )
         });
+        if reload {
+            self.reload_page();
+        }
         if settings {
             self.expanded = false;
             self.navigate(Page::Settings);

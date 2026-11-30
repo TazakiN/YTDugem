@@ -535,7 +535,7 @@ impl YTDugem {
             self.load_artist(browse_id);
         }
     }
-    fn load_artist(&mut self, browse_id: String) {
+    pub(super) fn load_artist(&mut self, browse_id: String) {
         self.artists
             .pages
             .insert(browse_id.clone(), Loadable::Loading);
@@ -645,6 +645,12 @@ impl YTDugem {
             });
         }
         self.navigate(Page::ArtistGrid(target));
+    }
+    /// Fetches an open "See all" grid again (Ctrl+R / F5).
+    pub(super) fn reload_grid(&mut self, target: BrowseTarget) {
+        if let Some((title, _)) = self.artists.grids.remove(&target) {
+            self.open_shelf(title, target);
+        }
     }
     pub(super) fn grid_loaded(
         &mut self,
