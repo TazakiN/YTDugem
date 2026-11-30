@@ -4822,7 +4822,11 @@ impl YTDugem {
         if t.extras
             && widgets::button(
                 ui,
-                Icon::Repeat,
+                if self.repeat == 2 {
+                    Icon::RepeatOnce
+                } else {
+                    Icon::Repeat
+                },
                 t.side,
                 self.repeat > 0,
                 if self.repeat == 2 {
