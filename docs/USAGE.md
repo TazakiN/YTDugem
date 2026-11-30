@@ -123,6 +123,7 @@ HTTP errors, geoblocks and rate limits can stop any individual source from worki
 | Ctrl+K | Command palette (search YouTube Music) |
 | Ctrl+, | Settings |
 | / | On the Settings page: focus the settings search |
+| Ctrl+R / F5 | Reload the open page (Home, Explore, search, library, album/playlist, artist) |
 | Enter | Submit |
 | Up / Down, Enter, Esc | In the search box: choose a recent search or suggestion, search for it, close the list |
 | Ctrl+Enter | Play the first local, search or collection result |
