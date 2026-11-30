@@ -510,9 +510,14 @@ impl YTDugem {
                 1 => "Repeat all",
                 _ => "Repeat one",
             };
+            let repeat_icon = if self.repeat == 2 {
+                Icon::RepeatOnce
+            } else {
+                Icon::Repeat
+            };
             let segments = [
                 (Icon::Shuffle, self.shuffle, "Shuffle"),
-                (Icon::Repeat, self.repeat > 0, repeat_label),
+                (repeat_icon, self.repeat > 0, repeat_label),
                 (Icon::Infinity, self.library.autoplay, "AutoPlay"),
             ];
             for (i, (icon, on, label)) in segments.into_iter().enumerate() {
@@ -520,9 +525,8 @@ impl YTDugem {
                     Pos2::new(pill.left() + i as f32 * (SEGMENT_TRIPLE + 1.0), pill.top()),
                     Vec2::new(SEGMENT_TRIPLE, ACTION),
                 );
-                let text = (i == 1 && self.repeat == 2).then_some("1");
                 if self
-                    .pill_segment(ui, pill, r, icon, 24.0, on, label, text)
+                    .pill_segment(ui, pill, r, icon, 24.0, on, label)
                     .clicked()
                 {
                     match i {
@@ -546,7 +550,6 @@ impl YTDugem {
                     23.0,
                     false,
                     "Audio output",
-                    None,
                 )
                 .clicked()
             {
@@ -565,7 +568,6 @@ impl YTDugem {
                 22.0,
                 false,
                 "Listen together (coming soon)",
-                None,
             );
         }
         // The output's name; a click opens the output dialog.
@@ -662,7 +664,6 @@ impl YTDugem {
         size: f32,
         highlighted: bool,
         label: &str,
-        text: Option<&str>,
     ) -> egui::Response {
         let response = ui
             .interact(
@@ -709,23 +710,12 @@ impl YTDugem {
             ui.painter().rect_filled(rect, corner, fill);
         }
         let tint = Color32::from_white_alpha(if highlighted { 255 } else { 190 });
-        match text {
-            Some(text) => {
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    text,
-                    FontId::new(17.0, egui::FontFamily::Name("bold".into())),
-                    tint,
-                );
-            }
-            None => widgets::paint(
-                ui.painter(),
-                icon,
-                Rect::from_center_size(rect.center(), Vec2::splat(size)),
-                tint,
-            ),
-        }
+        widgets::paint(
+            ui.painter(),
+            icon,
+            Rect::from_center_size(rect.center(), Vec2::splat(size)),
+            tint,
+        );
         if rect.right() < pill.right() - 1.0 {
             ui.painter().line_segment(
                 [
