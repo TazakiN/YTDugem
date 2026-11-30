@@ -262,34 +262,31 @@ pub fn audio_devices() -> Result<Vec<(String, String)>> {
         .context("Enumerating audio devices with mpv")?;
     let text = String::from_utf8_lossy(&output.stdout).to_string()
         + &String::from_utf8_lossy(&output.stderr);
-    let devices: Vec<_> = text
-        .lines()
-        .filter_map(|line| {
-            let start = line.find('\'')? + 1;
-            let end = line[start..].find('\'')? + start;
-            let id = line[start..end].trim();
-            if id.is_empty() || id == "auto" {
-                return None;
-            }
-            let label = line[end + 1..]
-                .trim()
-                .trim_start_matches('(')
-                .trim_end_matches(')')
-                .trim();
-            Some((
-                id.to_owned(),
-                if label.is_empty() {
-                    id.to_owned()
-                } else {
-                    label.to_owned()
-                },
-            ))
-        })
-        .collect();
+    let devices: Vec<_> = text.lines().filter_map(parse_device_line).collect();
     if !output.status.success() && devices.is_empty() {
         bail!("mpv did not provide audio devices: {}", text.trim());
     }
     Ok(devices)
+}
+
+/// Parse one `--audio-device=help` line, `  'id' (Label)`, into (id, label). Only the one
+/// wrapping pair of parentheses is removed, so labels such as `Speakers (Realtek(R) Audio)`
+/// keep their own closing parentheses.
+fn parse_device_line(line: &str) -> Option<(String, String)> {
+    let start = line.find('\'')? + 1;
+    let end = line[start..].find('\'')? + start;
+    let id = line[start..end].trim();
+    if id.is_empty() || id == "auto" {
+        return None;
+    }
+    let rest = line[end + 1..].trim();
+    let label = rest
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(rest)
+        .trim();
+    let label = if label.is_empty() { id } else { label };
+    Some((id.to_owned(), label.to_owned()))
 }
 
 /// How long a device list is trusted before mpv is asked again. Devices change rarely; a
@@ -1211,6 +1208,23 @@ mod stream_tests {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn device_labels_keep_their_own_closing_parentheses() {
+        let parse = |line| parse_device_line(line).unwrap();
+        assert_eq!(
+            parse("  'wasapi/{abc}' (Speakers (Realtek(R) Audio))"),
+            ("wasapi/{abc}".into(), "Speakers (Realtek(R) Audio)".into())
+        );
+        assert_eq!(
+            parse("  'wasapi/{def}' (Headphones (EarFun Wave Pro))"),
+            ("wasapi/{def}".into(), "Headphones (EarFun Wave Pro)".into())
+        );
+        assert_eq!(parse("  'null' (Null)"), ("null".into(), "Null".into()));
+        assert_eq!(parse("  'pulse'"), ("pulse".into(), "pulse".into()));
+        assert_eq!(parse_device_line("  'auto' (Autoselect device)"), None);
+        assert_eq!(parse_device_line("List of detected audio devices:"), None);
+    }
 
     #[test]
     fn a_recent_device_list_that_has_the_device_is_trusted_without_mpv() {
