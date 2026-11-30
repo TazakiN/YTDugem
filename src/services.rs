@@ -379,15 +379,32 @@ fn continuation(v: &Value) -> Option<String> {
     .filter(|s| !s.is_empty())
     .map(str::to_owned)
 }
-fn thumbnails(v: &Value) -> String {
+/// The largest of an item's thumbnails.
+fn best_thumbnail(v: &Value) -> Option<&Value> {
     v.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
         .or_else(|| v.pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails"))
         .or_else(|| v.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails"))
         .and_then(Value::as_array)
         .and_then(|a| a.last())
+}
+fn thumbnails(v: &Value) -> String {
+    best_thumbnail(v)
         .and_then(|x| x["url"].as_str())
         .unwrap_or("")
         .to_owned()
+}
+/// Whether a card shows a 16:9 frame: as YouTube states it, else as its thumbnail is sized
+/// (list items such as Explore's Trending give no `aspectRatio`).
+fn is_wide(v: &Value) -> bool {
+    if let Some(ratio) = v["aspectRatio"].as_str() {
+        return ratio == "MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_RECTANGLE_16_9";
+    }
+    let size = |key: &str| {
+        best_thumbnail(v)
+            .and_then(|t| t[key].as_f64())
+            .unwrap_or(0.0)
+    };
+    size("width") > size("height") * 1.5
 }
 fn shelf_item(v: &Value) -> ShelfItem {
     let title = text(&v["title"]).to_string();
@@ -417,8 +434,7 @@ fn shelf_item(v: &Value) -> ShelfItem {
         artists,
         credit,
         page_type,
-        wide: v["aspectRatio"].as_str()
-            == Some("MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_RECTANGLE_16_9"),
+        wide: is_wide(v),
     }
 }
 fn page_type(browse_endpoint: &Value) -> Option<&str> {
@@ -1960,6 +1976,25 @@ fn parse_progress(line: &str) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn list_cards_without_an_aspect_ratio_take_the_thumbnail_shape() {
+        let card = |w: u32, h: u32| {
+            json!({"musicResponsiveListItemRenderer":{
+                "thumbnail":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[
+                    {"url":"small","width":60,"height":60},{"url":"big","width":w,"height":h}]}}},
+                "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"}]}}}]}})
+        };
+        let mut items = vec![];
+        collect_cards(&json!([card(400, 225), card(226, 226)]), &mut items);
+        assert_eq!(
+            items.iter().map(|i| i.wide).collect::<Vec<_>>(),
+            [true, false]
+        );
+        // A stated aspect ratio wins over the thumbnail size.
+        let square = json!({"aspectRatio":"MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_SQUARE",
+            "thumbnailRenderer":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[{"url":"x","width":400,"height":225}]}}}});
+        assert!(!is_wide(&square));
+    }
 
     #[test]
     fn shared_client_builds_repeatedly() {
