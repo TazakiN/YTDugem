@@ -26,7 +26,7 @@ struct Report {
 }
 
 pub(super) struct Stats {
-    log: StatsLog,
+    pub(super) log: StatsLog,
     path: PathBuf,
     /// The file could not be read: nothing is recorded or saved, so it is never overwritten.
     error: Option<String>,
@@ -351,9 +351,11 @@ impl YTDugem {
             let ui = &mut cols[0];
             section_heading(ui, "Top songs");
             for (i, row) in tracks.iter().enumerate() {
-                if ranked_row(ui, i, row, false).clicked() {
+                let response = ranked_row(ui, i, row, false);
+                if response.clicked() {
                     play = Some(row.track.clone());
                 }
+                self.track_popup(egui::Popup::context_menu(&response), &row.track);
             }
             let ui = if columns == 3 {
                 &mut cols[1]
@@ -647,6 +649,7 @@ fn bar_chart(ui: &mut egui::Ui, values: &[f64], width: f32, label: impl Fn(usize
 fn ranked_row(ui: &mut egui::Ui, index: usize, row: &Ranked, round: bool) -> egui::Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 52.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &row.title));
     if response.hovered() {
         ui.painter().rect_filled(rect, 5.0, widgets::white_alpha(8));
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

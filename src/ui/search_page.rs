@@ -81,7 +81,7 @@ impl YTDugem {
     }
 
     /// The top result as a large card: artwork, name, kind, and Play (a song) or Open (an
-    /// artist). Clicking anywhere does the same.
+    /// artist). Clicking anywhere does the same; a song right-clicked opens its menu.
     pub(super) fn top_result_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -145,6 +145,10 @@ impl YTDugem {
         let pressed = region(ui, button, |ui| {
             artist::pill(ui, icon, label, true, true).clicked()
         });
+        if let TopResult::Song(t) = top {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+            self.track_popup(egui::Popup::context_menu(&response), t);
+        }
         if pressed || response.clicked() {
             match top {
                 TopResult::Artist(item) => self.open_item(item.clone()),
