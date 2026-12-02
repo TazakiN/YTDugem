@@ -133,7 +133,7 @@ impl YTDugem {
         ui.add_space(24.0);
         if c.tracks.is_empty() {
             ui.label(
-                RichText::new(if self.busy {
+                RichText::new(if self.collection_busy {
                     "Loading music…"
                 } else {
                     "No music here yet"
@@ -166,7 +166,7 @@ impl YTDugem {
                     "Load more tracks"
                 };
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new(label))
+                    .add_enabled(!self.collection_busy, egui::Button::new(label))
                     .clicked()
                 {
                     self.more_collection();

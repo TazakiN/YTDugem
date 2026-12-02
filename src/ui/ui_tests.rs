@@ -297,6 +297,35 @@ fn load_failure_shows_retry_on_the_collection_page() {
 }
 
 #[test]
+fn failed_search_shows_the_error_and_retry_not_empty_results() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.submitted_query = "dewa 19".into();
+    app.page = Page::Search("dewa 19".into());
+    app.request = 1;
+    app.tx
+        .send(Event::Results(1, Err("offline".into())))
+        .unwrap();
+    app.events(&egui::Context::default());
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Retry");
+    h.get_by_label("offline");
+    assert!(h.query_by_label("No music here yet").is_none());
+}
+
+#[test]
+fn a_loading_collection_does_not_show_loading_on_the_search_page() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.submitted_query = "no such song".into();
+    app.page = Page::Search("no such song".into());
+    app.collection_busy = true;
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_label("No music here yet");
+    assert!(h.query_by_label("Loading music…").is_none());
+}
+
+#[test]
 fn back_returns_to_the_album_it_came_from() {
     use egui_kittest::kittest::Queryable;
     let mut app = app();
@@ -365,10 +394,13 @@ fn back_drops_the_answer_for_the_album_left_loading() {
     app.collection_request += 1;
     app.collection_key = Some(key);
     app.collection = None;
-    app.busy = true;
+    app.collection_busy = true;
     let stale = app.collection_request;
     app.go_back();
-    assert!(!app.busy, "Load more must not wait on the abandoned album");
+    assert!(
+        !app.collection_busy,
+        "Load more must not wait on the abandoned album"
+    );
     app.tx.send(Event::Collection(stale, Ok(late))).unwrap();
     app.events(&egui::Context::default());
     assert_eq!(app.collection.as_ref().unwrap().title, "Album 1");

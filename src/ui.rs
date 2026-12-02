@@ -279,7 +279,10 @@ pub struct YTDugem {
     submitted_query: String,
     results: Vec<Track>,
     request: u64,
-    busy: bool,
+    /// The search `request` names has not answered yet.
+    search_busy: bool,
+    /// Why the last search failed; its page shows it with Retry instead of empty results.
+    search_error: Option<String>,
     home: Vec<HomeShelf>,
     home_request: u64,
     home_pending: usize,
@@ -302,6 +305,8 @@ pub struct YTDugem {
     collection_key: Option<CollectionKey>,
     /// Why the collection page could not load; shown in place of the spinner.
     collection_error: Option<String>,
+    /// The collection page or its next page is loading.
+    collection_busy: bool,
     /// The last "Load more tracks" request failed; its button stays for another try.
     collection_more_failed: bool,
     tx: Sender<Event>,
@@ -660,7 +665,8 @@ impl YTDugem {
             submitted_query: String::new(),
             results: vec![],
             request: 0,
-            busy: false,
+            search_busy: false,
+            search_error: None,
             home: vec![],
             home_request: 0,
             home_pending: 0,
@@ -677,6 +683,7 @@ impl YTDugem {
             collection_request: 0,
             collection_key: None,
             collection_error: None,
+            collection_busy: false,
             collection_more_failed: false,
             tx,
             rx,
@@ -913,7 +920,7 @@ impl YTDugem {
             (Page::Collection(key), kept) if self.collection_key.as_ref() != Some(key) => {
                 if let Some(Shown::Collection(c)) = kept {
                     self.collection_request += 1;
-                    self.busy = false;
+                    self.collection_busy = false;
                     self.collection = Some(*c);
                     self.collection_key = Some(key.clone());
                     self.collection_error = None;
@@ -931,7 +938,8 @@ impl YTDugem {
                 }) = kept
                 {
                     self.request += 1;
-                    self.busy = false;
+                    self.search_busy = false;
+                    self.search_error = None;
                     self.submitted_query = q.clone();
                     self.results = results;
                     self.artists.results = artists;
@@ -953,11 +961,17 @@ impl YTDugem {
                 .collection
                 .clone()
                 .map(|c| Shown::Collection(Box::new(c))),
-            Page::Search(q) if *q == self.submitted_query && !self.busy => Some(Shown::Search {
-                results: self.results.clone(),
-                artists: self.artists.results.clone(),
-                playlists: self.artists.playlists.clone(),
-            }),
+            Page::Search(q)
+                if *q == self.submitted_query
+                    && !self.search_busy
+                    && self.search_error.is_none() =>
+            {
+                Some(Shown::Search {
+                    results: self.results.clone(),
+                    artists: self.artists.results.clone(),
+                    playlists: self.artists.playlists.clone(),
+                })
+            }
             _ => None,
         };
         if let Some(shown) = shown {
@@ -1049,7 +1063,8 @@ impl YTDugem {
     fn run_search(&mut self, q: String) {
         self.request += 1;
         let id = self.request;
-        self.busy = true;
+        self.search_busy = true;
+        self.search_error = None;
         self.results.clear();
         self.submitted_query = q.clone();
         self.search_artists(id, q.clone());
@@ -1077,7 +1092,7 @@ impl YTDugem {
     fn load_collection(&mut self, key: CollectionKey) {
         self.collection_request += 1;
         let request = self.collection_request;
-        self.busy = true;
+        self.collection_busy = true;
         self.collection = None;
         self.collection_key = Some(key.clone());
         self.collection_error = None;
@@ -1108,7 +1123,7 @@ impl YTDugem {
         }
     }
     fn more_collection(&mut self) {
-        if self.busy {
+        if self.collection_busy {
             return;
         }
         if let Some(token) = self
@@ -1116,7 +1131,7 @@ impl YTDugem {
             .as_ref()
             .and_then(|c| c.continuation.clone())
         {
-            self.busy = true;
+            self.collection_busy = true;
             self.collection_more_failed = false;
             let tx = self.tx.clone();
             let id = self.collection_request;
@@ -1563,7 +1578,9 @@ impl YTDugem {
         self.collection_request += 1;
         self.lyrics_request += 1;
         self.radio_request += 1;
-        self.busy = false;
+        self.search_busy = false;
+        self.search_error = None;
+        self.collection_busy = false;
         self.results.clear();
         self.submitted_query.clear();
         self.home.clear();
@@ -4679,10 +4696,11 @@ impl YTDugem {
                     self.prepared = stream.map(|s| (key, s, Instant::now()));
                 }
                 Event::Results(id, r) if id == self.request => {
-                    self.busy = false;
+                    self.search_busy = false;
                     match r {
                         Ok(t) => self.results = t,
-                        Err(e) => self.toast_error(e),
+                        // Said on the search page, with Retry, so it does not read as no matches.
+                        Err(e) => self.search_error = Some(e),
                     }
                 }
                 Event::Home(id, r) if id == self.home_request => {
@@ -4749,7 +4767,7 @@ impl YTDugem {
                     self.artists.playlists = r.unwrap_or_default();
                 }
                 Event::Collection(id, r) if id == self.collection_request => {
-                    self.busy = false;
+                    self.collection_busy = false;
                     match r {
                         Ok(c) => {
                             if let Some(old) = self.collection.as_mut() {
@@ -5610,6 +5628,14 @@ impl YTDugem {
         self.track_popup(egui::Popup::context_menu(&response), track);
         response.clicked()
     }
+    /// Whether the open page itself is still loading, so its empty list reads as loading.
+    fn page_loading(&self) -> bool {
+        match self.page {
+            Page::Search(_) => self.search_busy,
+            Page::Collection(_) => self.collection_busy,
+            _ => false,
+        }
+    }
     fn track_list(&mut self, ui: &mut egui::Ui, tracks: Vec<Track>, origin: &str) {
         self.track_list_with(ui, tracks, origin, true, 0);
     }
@@ -5626,7 +5652,7 @@ impl YTDugem {
         if tracks.is_empty() {
             ui.add_space(28.0);
             ui.label(
-                RichText::new(if self.busy {
+                RichText::new(if self.page_loading() {
                     "Loading music…"
                 } else {
                     "No music here yet"
@@ -5875,7 +5901,7 @@ impl YTDugem {
                         "Load more tracks"
                     };
                     if ui
-                        .add_enabled(!self.busy, egui::Button::new(label))
+                        .add_enabled(!self.collection_busy, egui::Button::new(label))
                         .clicked()
                     {
                         self.more_collection();
@@ -8720,11 +8746,44 @@ mod stale_result_tests {
         let mut app = app();
         app.collection_request = 1;
         app.collection = None;
-        app.busy = true;
+        app.collection_busy = true;
         deliver(&mut app, Event::Collection(1, Err("offline".into())));
         assert_eq!(app.collection_error, Some("offline".into()));
-        assert!(!app.busy);
+        assert!(!app.collection_busy);
         assert!(app.toast_queue.is_empty());
+    }
+
+    #[test]
+    fn load_failure_of_a_search_is_kept_for_its_page() {
+        let mut app = app();
+        app.request = 1;
+        app.search_busy = true;
+        deliver(&mut app, Event::Results(1, Err("offline".into())));
+        assert_eq!(app.search_error, Some("offline".into()));
+        assert!(!app.search_busy);
+        assert!(app.toast_queue.is_empty());
+    }
+
+    #[test]
+    fn load_failure_of_a_stale_search_is_ignored() {
+        let mut app = app();
+        app.request = 2;
+        app.search_busy = true;
+        deliver(&mut app, Event::Results(1, Err("offline".into())));
+        assert!(app.search_error.is_none());
+        assert!(app.search_busy);
+    }
+
+    #[test]
+    fn back_does_not_keep_a_failed_search_as_empty_results() {
+        let mut app = app();
+        app.navigate(Page::Search("x".into()));
+        app.submitted_query = "x".into();
+        app.request = 1;
+        deliver(&mut app, Event::Results(1, Err("offline".into())));
+        app.navigate(Page::Library);
+        app.keep_shown();
+        assert!(app.kept.is_empty());
     }
 
     #[test]
@@ -8757,11 +8816,11 @@ mod stale_result_tests {
             ..Default::default()
         });
         app.collection_request = 1;
-        app.busy = true;
+        app.collection_busy = true;
         deliver(&mut app, Event::Collection(1, Err("offline".into())));
         assert_eq!(app.collection.unwrap().continuation, Some("c".into()));
         assert!(app.collection_more_failed);
-        assert!(!app.busy);
+        assert!(!app.collection_busy);
         assert!(app.collection_error.is_none());
     }
 
