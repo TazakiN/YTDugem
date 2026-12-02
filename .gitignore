@@ -7,3 +7,5 @@ __pycache__/
 tests/snapshots/
 # Local git worktrees made by coding agents
 /.claude/worktrees/
+# Landing page build output (website/build.sh)
+/_site/
