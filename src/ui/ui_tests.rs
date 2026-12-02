@@ -592,6 +592,49 @@ fn a_long_error_toast_closes_from_its_cross() {
 }
 
 #[test]
+fn play_and_ctrl_enter_see_the_list_as_filtered() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.library.local = (0..3).map(track).collect();
+    app.page = Page::Local;
+    let mut h = harness(app, 1440.0, 900.0);
+    fn filter(n: &egui_kittest::kittest::AccessKitNode<'_>) -> bool {
+        n.placeholder() == Some("Filter by title, artist or album")
+    }
+    h.get_by(filter).focus();
+    h.run();
+    h.get_by(filter).type_text("pupus");
+    h.run_steps(2);
+    let local = h.state().library.local.clone();
+    let shown = library_view::as_shown(&h.ctx, &local, "Local music");
+    assert_eq!(
+        shown.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+        ["Pupus"]
+    );
+}
+
+#[test]
+fn a_playlist_filter_with_no_match_leaves_nothing_to_play() {
+    use egui_kittest::kittest::{NodeT as _, Queryable};
+    fn filter(n: &egui_kittest::kittest::AccessKitNode<'_>) -> bool {
+        n.placeholder() == Some("Filter by title, artist or album")
+    }
+    let mut app = app();
+    app.library.playlists = vec![store::Playlist {
+        id: "p".into(),
+        name: "Mix".into(),
+        tracks: (0..3).map(track).collect(),
+    }];
+    app.page = Page::Playlist(0);
+    let mut h = harness(app, 1440.0, 900.0);
+    assert!(!h.get_by_label("Play").accesskit_node().is_disabled());
+    h.get_by(filter).focus();
+    h.run();
+    h.get_by(filter).type_text("nothing like this");
+    h.run_steps(3);
+    assert!(h.get_by_label("Play").accesskit_node().is_disabled());
+}
+
 fn settings_show_the_data_folder() {
     use egui_kittest::kittest::Queryable;
     let mut app = app();
