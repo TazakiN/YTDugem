@@ -297,6 +297,35 @@ fn load_failure_shows_retry_on_the_collection_page() {
 }
 
 #[test]
+fn failed_search_shows_the_error_and_retry_not_empty_results() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.submitted_query = "dewa 19".into();
+    app.page = Page::Search("dewa 19".into());
+    app.request = 1;
+    app.tx
+        .send(Event::Results(1, Err("offline".into())))
+        .unwrap();
+    app.events(&egui::Context::default());
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Retry");
+    h.get_by_label("offline");
+    assert!(h.query_by_label("No music here yet").is_none());
+}
+
+#[test]
+fn a_loading_collection_does_not_show_loading_on_the_search_page() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.submitted_query = "no such song".into();
+    app.page = Page::Search("no such song".into());
+    app.collection_busy = true;
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_label("No music here yet");
+    assert!(h.query_by_label("Loading music…").is_none());
+}
+
+#[test]
 fn back_returns_to_the_album_it_came_from() {
     use egui_kittest::kittest::Queryable;
     let mut app = app();
@@ -365,10 +394,13 @@ fn back_drops_the_answer_for_the_album_left_loading() {
     app.collection_request += 1;
     app.collection_key = Some(key);
     app.collection = None;
-    app.busy = true;
+    app.collection_busy = true;
     let stale = app.collection_request;
     app.go_back();
-    assert!(!app.busy, "Load more must not wait on the abandoned album");
+    assert!(
+        !app.collection_busy,
+        "Load more must not wait on the abandoned album"
+    );
     app.tx.send(Event::Collection(stale, Ok(late))).unwrap();
     app.events(&egui::Context::default());
     assert_eq!(app.collection.as_ref().unwrap().title, "Album 1");
@@ -776,6 +808,7 @@ fn a_playlist_filter_with_no_match_leaves_nothing_to_play() {
     assert!(h.get_by_label("Play").accesskit_node().is_disabled());
 }
 
+#[test]
 fn settings_show_the_data_folder() {
     use egui_kittest::kittest::Queryable;
     let mut app = app();
@@ -1044,4 +1077,191 @@ fn the_spinner_is_a_play_pause_button_while_a_song_opens() {
     h.get_by_label("Starts paused · Space to play").click();
     h.run_steps(2);
     assert!(!h.state().pause_when_ready);
+}
+
+/// The song menu's entries that only the player's menu used to have.
+fn assert_full_song_menu(h: &Harness<'static, YTDugem>) {
+    use egui_kittest::kittest::{NodeT as _, Queryable};
+    for label in ["Play next", "Add to queue", "Add to playlist", "Download"] {
+        h.get_by_label(label);
+    }
+    for label in ["Start radio", "Open album", "Open artist"] {
+        assert!(
+            !h.get_by_label(label).accesskit_node().is_disabled(),
+            "{label} is offered"
+        );
+    }
+}
+
+#[test]
+fn a_song_rows_menu_offers_radio_album_and_artist() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.page = Page::History;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.query_all_by_label("···").next().unwrap().click();
+    h.run_steps(2);
+    assert_full_song_menu(&h);
+}
+
+#[test]
+fn a_right_clicked_song_card_opens_the_song_menu() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(app(), 1440.0, 2000.0);
+    h.get_by_label("Video 1").click_secondary();
+    h.run_steps(2);
+    assert_full_song_menu(&h);
+}
+
+#[test]
+fn a_right_clicked_album_card_has_no_song_menu() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(app(), 1440.0, 2000.0);
+    h.get_by_label("Album 1").click_secondary();
+    h.run_steps(2);
+    assert!(h.query_by_label("Start radio").is_none());
+}
+
+#[test]
+fn a_right_clicked_song_top_result_opens_the_song_menu() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = search_app();
+    app.artists.results.clear();
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Kangen").click_secondary();
+    h.run_steps(2);
+    assert_full_song_menu(&h);
+}
+
+#[test]
+fn a_right_clicked_top_song_in_stats_opens_the_song_menu() {
+    use egui_kittest::kittest::{NodeT as _, Queryable};
+    let mut app = app();
+    app.stats.log.events = vec![crate::stats::PlayEvent {
+        track: track(0),
+        at: crate::stats::now(),
+        listened: 120.0,
+    }];
+    app.page = Page::Stats;
+    let mut h = harness(app, 1440.0, 2000.0);
+    // The Wrapped card names the song too; the Top songs row is the button.
+    h.query_all_by_label("Kangen")
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+        .unwrap()
+        .click_secondary();
+    h.run_steps(2);
+    assert_full_song_menu(&h);
+}
+
+#[test]
+fn queueing_from_a_song_menu_says_so() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(app(), 1440.0, 2000.0);
+    h.get_by_label("Video 1").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Add to queue").click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.queue.len(), 1);
+    assert_eq!(h.state().toasts.len(), 1);
+}
+
+#[test]
+fn accessible_settings_switch_toggles_by_its_name() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.navigate(Page::Settings);
+    app.settings_query = "Record listening".into();
+    let before = app.library.record_stats;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_role_and_label(egui::Role::CheckBox, "Record listening stats")
+        .click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.record_stats, !before);
+}
+
+#[test]
+fn accessible_account_menu_signs_out_by_name() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = signed_in();
+    h.get_by_role_and_label(egui::Role::Button, "Account")
+        .click();
+    h.run_steps(2);
+    h.get_by_label("Sign out").click();
+    h.run_steps(2);
+    assert!(h.state().confirm_sign_out);
+    assert!(
+        h.state().account.is_some(),
+        "only asked, nothing signed out"
+    );
+}
+
+#[test]
+fn accessible_account_menu_offers_sign_in_when_signed_out() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(app(), 1440.0, 900.0);
+    h.get_by_role_and_label(egui::Role::Button, "Account")
+        .click();
+    h.run_steps(2);
+    h.get_by_label("Sign in");
+}
+
+#[test]
+fn accessible_switch_account_rows_have_names() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.account = Some(Account {
+        name: "Sunny".into(),
+        ..Default::default()
+    });
+    app.account_playlists = Some(vec![]);
+    app.channels = vec![
+        auth::Channel {
+            name: "Sunny".into(),
+            email: "sunny@example.com".into(),
+            ..Default::default()
+        },
+        auth::Channel {
+            name: "Sunny Covers".into(),
+            handle: "@sunnycovers".into(),
+            account_index: 1,
+            ..Default::default()
+        },
+    ];
+    app.switch_account = true;
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_role_and_label(egui::Role::Button, "Sunny sunny@example.com");
+    h.get_by_role_and_label(egui::Role::Button, "Sunny Covers @sunnycovers");
+}
+
+#[test]
+fn accessible_palette_rows_have_names() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.palette_open = true;
+    app.palette_query = "dewa".into();
+    app.palette_suggestions = vec!["dewa 19".into(), "dewa 19 kangen".into()];
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_role_and_label(egui::Role::ListItem, "dewa 19");
+    h.get_by_role_and_label(egui::Role::ListItem, "dewa 19 kangen");
+}
+
+#[test]
+fn accessible_player_bar_controls_have_names() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.current = Some(track(0));
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_role_and_label(egui::Role::Slider, "Seek playback position");
+    h.get_by_role_and_label(egui::Role::Button, "Open Now Playing")
+        .click();
+    h.run_steps(2);
+    assert!(h.state().expanded);
+}
+
+#[test]
+fn accessible_queue_rows_have_names() {
+    use egui_kittest::kittest::Queryable;
+    let h = queue_pane((0..3).map(track).collect());
+    assert_eq!(h.query_all_by_label("Reorder").count(), 3);
+    assert_eq!(h.query_all_by_label("Remove from queue").count(), 3);
 }

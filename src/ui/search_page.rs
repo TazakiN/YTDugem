@@ -33,6 +33,15 @@ impl YTDugem {
             },
             26.0,
         ));
+        if let Some(e) = self.search_error.clone() {
+            ui.add_space(28.0);
+            ui.label("Could not search. Check your connection or account.");
+            ui.label(RichText::new(e).color(MUTED));
+            if ui.button("Retry").clicked() {
+                self.run_search(self.submitted_query.clone());
+            }
+            return;
+        }
         let songs = self.results.clone();
         let Some(top) = top_result(&self.artists.results, &songs) else {
             // Nothing yet (or no matches): the playlists, if any, and the list's own message.
@@ -81,7 +90,7 @@ impl YTDugem {
     }
 
     /// The top result as a large card: artwork, name, kind, and Play (a song) or Open (an
-    /// artist). Clicking anywhere does the same.
+    /// artist). Clicking anywhere does the same; a song right-clicked opens its menu.
     pub(super) fn top_result_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -145,6 +154,10 @@ impl YTDugem {
         let pressed = region(ui, button, |ui| {
             artist::pill(ui, icon, label, true, true).clicked()
         });
+        if let TopResult::Song(t) = top {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+            self.track_popup(egui::Popup::context_menu(&response), t);
+        }
         if pressed || response.clicked() {
             match top {
                 TopResult::Artist(item) => self.open_item(item.clone()),

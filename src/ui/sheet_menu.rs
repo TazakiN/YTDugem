@@ -51,6 +51,7 @@ pub(super) fn menu_row(
     };
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if enabled && response.hovered() {
         ui.painter()
             .rect_filled(rect, 6.0, widgets::white_alpha(18));
@@ -248,34 +249,10 @@ impl YTDugem {
                 self.open_playlist_dialog(PlaylistDialog::AddTo { track });
             }
             MenuAction::Download => self.download(track),
-            MenuAction::Radio => {
-                self.now_origin = format!("{} Radio", track.title);
-                self.library.queue.clear();
-                self.radio_pending = false;
-                self.fetch_radio();
-                self.save();
-            }
-            MenuAction::PlayNext => {
-                self.library.queue.insert(0, track);
-                self.save();
-            }
-            MenuAction::AddToQueue => {
-                self.library.queue.push(track);
-                self.save();
-            }
-            MenuAction::OpenAlbum(id) => {
-                let title = if track.album.is_empty() {
-                    "Album".to_owned()
-                } else {
-                    track.album.clone()
-                };
-                self.expanded = false;
-                self.open_item(ShelfItem {
-                    browse_id: Some(id),
-                    title,
-                    ..Default::default()
-                });
-            }
+            MenuAction::Radio => self.start_radio(track),
+            MenuAction::PlayNext => self.play_next(track),
+            MenuAction::AddToQueue => self.add_to_queue(track),
+            MenuAction::OpenAlbum(id) => self.open_album(id, &track.album),
             MenuAction::OpenArtist(id) => self.open_artist(id),
             MenuAction::SleepIn(minutes) => {
                 self.stop_after_track = false;
@@ -297,6 +274,77 @@ impl YTDugem {
                     .copy_text(format!("https://music.youtube.com/watch?v={}", track.id));
                 self.toast_success("Link copied");
             }
+        }
+    }
+
+    /// Queues a song to play after the current one.
+    pub(super) fn play_next(&mut self, track: Track) {
+        self.library.queue.insert(0, track);
+        self.save();
+        self.toast_info("Plays next");
+    }
+
+    pub(super) fn add_to_queue(&mut self, track: Track) {
+        self.library.queue.push(track);
+        self.save();
+        self.toast_info("Added to queue");
+    }
+
+    /// Replaces the queue with the song's radio, playing the song first if it is not playing.
+    pub(super) fn start_radio(&mut self, track: Track) {
+        let origin = format!("{} Radio", track.title);
+        if self.current.as_ref().map(Track::key) == Some(track.key()) {
+            self.library.queue.clear();
+            self.radio_pending = false;
+        } else {
+            self.start_tracks(vec![track], 0, &origin);
+        }
+        self.now_origin = origin;
+        self.fetch_radio();
+        self.save();
+    }
+
+    pub(super) fn open_album(&mut self, browse_id: String, name: &str) {
+        let title = if name.is_empty() { "Album" } else { name };
+        self.open_item(ShelfItem {
+            browse_id: Some(browse_id),
+            title: title.to_owned(),
+            ..Default::default()
+        });
+    }
+
+    /// Opens a song's album: already known for the playing song, else asked of YouTube.
+    pub(super) fn open_track_album(&mut self, track: &Track) {
+        let known = self
+            .song_info
+            .as_ref()
+            .filter(|(k, _)| k == track.key())
+            .and_then(|(_, i)| i.album_browse_id.clone());
+        if let Some(id) = known {
+            self.open_album(id, &track.album);
+            return;
+        }
+        self.album_lookup_request += 1;
+        let (request, tx, song) = (self.album_lookup_request, self.tx.clone(), track.clone());
+        std::thread::spawn(move || {
+            let result = services::song_info(&song.id).map_err(err);
+            let _ = tx.send(Event::AlbumLookup(request, song, result));
+        });
+    }
+
+    pub(super) fn album_found(
+        &mut self,
+        request: u64,
+        track: Track,
+        result: Result<services::SongInfo, String>,
+    ) {
+        if request != self.album_lookup_request {
+            return;
+        }
+        match result.map(|info| info.album_browse_id) {
+            Ok(Some(id)) => self.open_album(id, &track.album),
+            Ok(None) => self.toast_info(format!("No album page found for {}", track.title)),
+            Err(e) => self.toast_error(e),
         }
     }
 }

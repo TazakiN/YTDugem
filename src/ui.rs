@@ -181,6 +181,8 @@ enum Event {
     Translated(u64, Result<Translation, String>),
     Romanized(u64, String, Result<Romanization, String>),
     SongInfo(u64, String, Result<services::SongInfo, String>),
+    /// A song menu's Open album lookup (request), for the song it was asked for.
+    AlbumLookup(u64, Track, Result<services::SongInfo, String>),
     /// A rating sent for a track under (account epoch); carries the rating it replaced, to
     /// restore on failure.
     Rated(
@@ -277,7 +279,10 @@ pub struct YTDugem {
     submitted_query: String,
     results: Vec<Track>,
     request: u64,
-    busy: bool,
+    /// The search `request` names has not answered yet.
+    search_busy: bool,
+    /// Why the last search failed; its page shows it with Retry instead of empty results.
+    search_error: Option<String>,
     home: Vec<HomeShelf>,
     home_request: u64,
     home_pending: usize,
@@ -300,6 +305,8 @@ pub struct YTDugem {
     collection_key: Option<CollectionKey>,
     /// Why the collection page could not load; shown in place of the spinner.
     collection_error: Option<String>,
+    /// The collection page or its next page is loading.
+    collection_busy: bool,
     /// The last "Load more tracks" request failed; its button stays for another try.
     collection_more_failed: bool,
     tx: Sender<Event>,
@@ -446,6 +453,7 @@ pub struct YTDugem {
     /// Rating and album/artist pages of (track key), for the sheet's like button and menu.
     song_info: Option<(String, services::SongInfo)>,
     song_info_request: u64,
+    album_lookup_request: u64,
     /// Bumped whenever the account changes, so ratings and liked songs of another account are
     /// dropped when they arrive.
     account_epoch: u64,
@@ -657,7 +665,8 @@ impl YTDugem {
             submitted_query: String::new(),
             results: vec![],
             request: 0,
-            busy: false,
+            search_busy: false,
+            search_error: None,
             home: vec![],
             home_request: 0,
             home_pending: 0,
@@ -674,6 +683,7 @@ impl YTDugem {
             collection_request: 0,
             collection_key: None,
             collection_error: None,
+            collection_busy: false,
             collection_more_failed: false,
             tx,
             rx,
@@ -774,6 +784,7 @@ impl YTDugem {
             output_open: false,
             song_info: None,
             song_info_request: 0,
+            album_lookup_request: 0,
             account_epoch: 0,
             liked_songs: None,
             liked_songs_loading: false,
@@ -909,7 +920,7 @@ impl YTDugem {
             (Page::Collection(key), kept) if self.collection_key.as_ref() != Some(key) => {
                 if let Some(Shown::Collection(c)) = kept {
                     self.collection_request += 1;
-                    self.busy = false;
+                    self.collection_busy = false;
                     self.collection = Some(*c);
                     self.collection_key = Some(key.clone());
                     self.collection_error = None;
@@ -927,7 +938,8 @@ impl YTDugem {
                 }) = kept
                 {
                     self.request += 1;
-                    self.busy = false;
+                    self.search_busy = false;
+                    self.search_error = None;
                     self.submitted_query = q.clone();
                     self.results = results;
                     self.artists.results = artists;
@@ -949,11 +961,17 @@ impl YTDugem {
                 .collection
                 .clone()
                 .map(|c| Shown::Collection(Box::new(c))),
-            Page::Search(q) if *q == self.submitted_query && !self.busy => Some(Shown::Search {
-                results: self.results.clone(),
-                artists: self.artists.results.clone(),
-                playlists: self.artists.playlists.clone(),
-            }),
+            Page::Search(q)
+                if *q == self.submitted_query
+                    && !self.search_busy
+                    && self.search_error.is_none() =>
+            {
+                Some(Shown::Search {
+                    results: self.results.clone(),
+                    artists: self.artists.results.clone(),
+                    playlists: self.artists.playlists.clone(),
+                })
+            }
             _ => None,
         };
         if let Some(shown) = shown {
@@ -1045,7 +1063,8 @@ impl YTDugem {
     fn run_search(&mut self, q: String) {
         self.request += 1;
         let id = self.request;
-        self.busy = true;
+        self.search_busy = true;
+        self.search_error = None;
         self.results.clear();
         self.submitted_query = q.clone();
         self.search_artists(id, q.clone());
@@ -1073,7 +1092,7 @@ impl YTDugem {
     fn load_collection(&mut self, key: CollectionKey) {
         self.collection_request += 1;
         let request = self.collection_request;
-        self.busy = true;
+        self.collection_busy = true;
         self.collection = None;
         self.collection_key = Some(key.clone());
         self.collection_error = None;
@@ -1104,7 +1123,7 @@ impl YTDugem {
         }
     }
     fn more_collection(&mut self) {
-        if self.busy {
+        if self.collection_busy {
             return;
         }
         if let Some(token) = self
@@ -1112,7 +1131,7 @@ impl YTDugem {
             .as_ref()
             .and_then(|c| c.continuation.clone())
         {
-            self.busy = true;
+            self.collection_busy = true;
             self.collection_more_failed = false;
             let tx = self.tx.clone();
             let id = self.collection_request;
@@ -1559,7 +1578,9 @@ impl YTDugem {
         self.collection_request += 1;
         self.lyrics_request += 1;
         self.radio_request += 1;
-        self.busy = false;
+        self.search_busy = false;
+        self.search_error = None;
+        self.collection_busy = false;
         self.results.clear();
         self.submitted_query.clear();
         self.home.clear();
@@ -3005,7 +3026,7 @@ impl YTDugem {
                 "Opens this project. {song_name}, {artist_name} and {album_name} are filled in."
             };
             setting_row(ui, rows[4 + i], subtitle, |ui| {
-                changed |= toggle_switch(ui, &mut card.buttons[i]).changed();
+                changed |= toggle_switch(ui, &mut card.buttons[i], rows[4 + i]).changed();
                 ui.add_space(8.0);
                 changed |= ui
                     .add_enabled(
@@ -3855,6 +3876,9 @@ impl YTDugem {
                                 Vec2::new(ui.available_width(), 34.0),
                                 egui::Sense::click(),
                             );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::ListItem, true, suggestion)
+                            });
                             let lit = self.palette_selected == Some(i) || response.hovered();
                             if lit {
                                 ui.painter()
@@ -4154,6 +4178,7 @@ impl YTDugem {
     /// the settings and the sign-in (Meiro `accountButton`).
     fn account_button(&mut self, ui: &mut egui::Ui) {
         let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Account"));
         let popup = ui.make_persistent_id("account-menu");
         let open = egui::Popup::is_id_open(ui.ctx(), popup);
         if response.hovered() || open {
@@ -4675,10 +4700,11 @@ impl YTDugem {
                     self.prepared = stream.map(|s| (key, s, Instant::now()));
                 }
                 Event::Results(id, r) if id == self.request => {
-                    self.busy = false;
+                    self.search_busy = false;
                     match r {
                         Ok(t) => self.results = t,
-                        Err(e) => self.toast_error(e),
+                        // Said on the search page, with Retry, so it does not read as no matches.
+                        Err(e) => self.search_error = Some(e),
                     }
                 }
                 Event::Home(id, r) if id == self.home_request => {
@@ -4732,6 +4758,7 @@ impl YTDugem {
                 Event::Artist(epoch, id, r) => self.artist_loaded(epoch, id, r),
                 Event::ArtistGrid(target, r) => self.grid_loaded(target, r),
                 Event::ArtistLookup(id, name, r) => self.artist_found(id, name, r),
+                Event::AlbumLookup(id, track, r) => self.album_found(id, track, r),
                 Event::ArtistQueue(id, origin, r) => self.artist_queue_loaded(id, origin, r),
                 Event::ArtistSubscribed(id, subscribed, r) => {
                     self.subscription_changed(id, subscribed, r)
@@ -4744,7 +4771,7 @@ impl YTDugem {
                     self.artists.playlists = r.unwrap_or_default();
                 }
                 Event::Collection(id, r) if id == self.collection_request => {
-                    self.busy = false;
+                    self.collection_busy = false;
                     match r {
                         Ok(c) => {
                             if let Some(old) = self.collection.as_mut() {
@@ -5412,8 +5439,10 @@ impl YTDugem {
             }
         }
     }
-    /// A song's menu entries, grouped and drawn like the player's menu (`sheet_menu`).
+    /// A song's menu entries, grouped and drawn like the player's menu (`sheet_menu`). Every
+    /// surface that shows one song (rows, cards, the top result, top songs) opens this menu.
     fn track_menu(&mut self, ui: &mut egui::Ui, track: &Track) {
+        let youtube = is_youtube_track(track);
         self.rating_menu(ui, track);
         self.playlist_menu(ui, track);
         sheet_menu::separator(ui);
@@ -5421,14 +5450,28 @@ impl YTDugem {
             self.download(track.clone());
             ui.close();
         }
+        if sheet_menu::menu_row(ui, Icon::Radio, "Start radio", None, youtube) {
+            self.start_radio(track.clone());
+            ui.close();
+        }
         if sheet_menu::menu_row(ui, Icon::PlayNext, "Play next", None, true) {
-            self.library.queue.insert(0, track.clone());
-            self.save();
+            self.play_next(track.clone());
             ui.close();
         }
         if sheet_menu::menu_row(ui, Icon::AddToQueue, "Add to queue", None, true) {
-            self.library.queue.push(track.clone());
-            self.save();
+            self.add_to_queue(track.clone());
+            ui.close();
+        }
+        sheet_menu::separator(ui);
+        if sheet_menu::menu_row(ui, Icon::Disc, "Open album", None, youtube) {
+            self.open_track_album(track);
+            ui.close();
+        }
+        let credited = artist::track_credit(track).into_iter().find_map(|(_, l)| l);
+        if sheet_menu::menu_row(ui, Icon::Person, "Open artist", None, credited.is_some()) {
+            if let Some(link) = credited {
+                self.open_artist_link(link);
+            }
             ui.close();
         }
         if self.page == Page::Downloads {
@@ -5589,6 +5632,14 @@ impl YTDugem {
         self.track_popup(egui::Popup::context_menu(&response), track);
         response.clicked()
     }
+    /// Whether the open page itself is still loading, so its empty list reads as loading.
+    fn page_loading(&self) -> bool {
+        match self.page {
+            Page::Search(_) => self.search_busy,
+            Page::Collection(_) => self.collection_busy,
+            _ => false,
+        }
+    }
     fn track_list(&mut self, ui: &mut egui::Ui, tracks: Vec<Track>, origin: &str) {
         self.track_list_with(ui, tracks, origin, true, 0);
     }
@@ -5605,7 +5656,7 @@ impl YTDugem {
         if tracks.is_empty() {
             ui.add_space(28.0);
             ui.label(
-                RichText::new(if self.busy {
+                RichText::new(if self.page_loading() {
                     "Loading music…"
                 } else {
                     "No music here yet"
@@ -5719,7 +5770,8 @@ impl YTDugem {
                 ui.label(RichText::new(&shelf.subtitle).color(MUTED));
             }
             ui.add_space(10.0);
-            if let Some(action) = artist::card_row(ui, &shelf.items, ("shelf", salt, shelf_i)) {
+            if let Some(action) = artist::card_row(self, ui, &shelf.items, ("shelf", salt, shelf_i))
+            {
                 self.card_clicked(action);
             }
             ui.add_space(34.0);
@@ -5853,7 +5905,7 @@ impl YTDugem {
                         "Load more tracks"
                     };
                     if ui
-                        .add_enabled(!self.busy, egui::Button::new(label))
+                        .add_enabled(!self.collection_busy, egui::Button::new(label))
                         .clicked()
                     {
                         self.more_collection();
@@ -6474,6 +6526,10 @@ fn account_row(ui: &mut egui::Ui, account: &auth::Channel, enabled: bool, curren
             egui::Sense::hover()
         },
     );
+    row.widget_info(|| {
+        let name = format!("{} {}", account.label(), account.detail());
+        egui::WidgetInfo::selected(egui::Role::Button, enabled, current, name.trim())
+    });
     let fill = if current || (row.hovered() && enabled) {
         16
     } else {
@@ -6990,7 +7046,7 @@ fn setting_row(
 fn toggle_row(ui: &mut egui::Ui, title: &str, subtitle: &str, on: &mut bool) -> bool {
     let mut changed = false;
     let label = setting_row(ui, title, subtitle, |ui| {
-        changed |= toggle_switch(ui, on).clicked();
+        changed |= toggle_switch(ui, on, title).clicked();
     });
     if label.clicked() {
         *on = !*on;
@@ -7002,13 +7058,13 @@ fn toggle_row(ui: &mut egui::Ui, title: &str, subtitle: &str, on: &mut bool) -> 
     changed
 }
 
-fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), egui::Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, ""));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, label));
     let t = ui.ctx().animate_bool(response.id, *on);
     let track = if *on {
         Color32::from_gray(236)
@@ -8464,8 +8520,7 @@ mod stale_result_tests {
             "x",
         );
         app.set_shuffle(true);
-        // What the row menu's Play next does.
-        app.library.queue.insert(0, local_tracks(&["z"]).remove(0));
+        app.play_next(local_tracks(&["z"]).remove(0));
         app.next(false);
         assert_eq!(current_id(&app), "z");
     }
@@ -8534,6 +8589,16 @@ mod stale_result_tests {
 
     fn toasts(app: &YTDugem) -> Vec<&str> {
         app.toast_queue.iter().map(|t| t.text.as_str()).collect()
+    }
+
+    #[test]
+    fn queue_actions_say_where_the_song_went() {
+        let mut app = app();
+        app.library.queue = local_tracks(&["a"]);
+        app.play_next(local_tracks(&["n"]).remove(0));
+        app.add_to_queue(local_tracks(&["q"]).remove(0));
+        assert_eq!(queue_ids(&app), ["n", "a", "q"]);
+        assert_eq!(toasts(&app), ["Plays next", "Added to queue"]);
     }
 
     #[test]
@@ -8689,11 +8754,44 @@ mod stale_result_tests {
         let mut app = app();
         app.collection_request = 1;
         app.collection = None;
-        app.busy = true;
+        app.collection_busy = true;
         deliver(&mut app, Event::Collection(1, Err("offline".into())));
         assert_eq!(app.collection_error, Some("offline".into()));
-        assert!(!app.busy);
+        assert!(!app.collection_busy);
         assert!(app.toast_queue.is_empty());
+    }
+
+    #[test]
+    fn load_failure_of_a_search_is_kept_for_its_page() {
+        let mut app = app();
+        app.request = 1;
+        app.search_busy = true;
+        deliver(&mut app, Event::Results(1, Err("offline".into())));
+        assert_eq!(app.search_error, Some("offline".into()));
+        assert!(!app.search_busy);
+        assert!(app.toast_queue.is_empty());
+    }
+
+    #[test]
+    fn load_failure_of_a_stale_search_is_ignored() {
+        let mut app = app();
+        app.request = 2;
+        app.search_busy = true;
+        deliver(&mut app, Event::Results(1, Err("offline".into())));
+        assert!(app.search_error.is_none());
+        assert!(app.search_busy);
+    }
+
+    #[test]
+    fn back_does_not_keep_a_failed_search_as_empty_results() {
+        let mut app = app();
+        app.navigate(Page::Search("x".into()));
+        app.submitted_query = "x".into();
+        app.request = 1;
+        deliver(&mut app, Event::Results(1, Err("offline".into())));
+        app.navigate(Page::Library);
+        app.keep_shown();
+        assert!(app.kept.is_empty());
     }
 
     #[test]
@@ -8726,11 +8824,11 @@ mod stale_result_tests {
             ..Default::default()
         });
         app.collection_request = 1;
-        app.busy = true;
+        app.collection_busy = true;
         deliver(&mut app, Event::Collection(1, Err("offline".into())));
         assert_eq!(app.collection.unwrap().continuation, Some("c".into()));
         assert!(app.collection_more_failed);
-        assert!(!app.busy);
+        assert!(!app.collection_busy);
         assert!(app.collection_error.is_none());
     }
 
