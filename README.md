@@ -15,7 +15,7 @@
 A Rust rewrite of [BitChord](https://github.com/kushagrasinghx/BitChord): drawn with egui, played through mpv.<br />
 No JVM, no embedded browser, no web frontend.
 
-[**Download**](#download) · [Features](#features) · [Screenshots](#screenshots) · [Build from source](#build-from-source) · [User guide](docs/USAGE.md) · [Contributing](#contributing)
+[**Download**](#download) · [Website](https://tazakin.github.io/YTDugem/) · [Features](#features) · [Screenshots](#screenshots) · [Build from source](#build-from-source) · [User guide](docs/USAGE.md) · [Contributing](#contributing)
 
 </div>
 
