@@ -1,8 +1,11 @@
+import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 
 SCRIPT = Path(__file__).with_name("package-windows.py")
@@ -53,6 +56,42 @@ class PackageWindowsTests(unittest.TestCase):
             package.asset_url(tools["mpv"]),
             "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261021/mpv-x86_64-20261021-git-e471496c56.7z",
         )
+
+    def test_update_parts_hold_exactly_the_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = ["YTDugem.exe", "tools/mpv.exe", "tools/d3dcompiler_43.dll", "tools/yt-dlp.exe", "tools/stray.dll", "source/src/main.rs"]
+            entries = []
+            for name in names:
+                file = root / "in" / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(name)
+                entries.append((file, f"YTDugem/{name}"))
+            out = root / "out"
+            out.mkdir()
+            owners = {"mpv.exe": "mpv", "d3dcompiler_43.dll": "mpv", "yt-dlp.exe": "yt-dlp"}
+            package.write_parts(entries, owners, out)
+            listed = json.loads((out / "YTDugem-windows-x86_64-update.json").read_text())["parts"]
+            by_asset = {part["asset"]: part for part in listed}
+            self.assertEqual(sorted(by_asset), [
+                "YTDugem-windows-x86_64-part-app.zip",
+                "YTDugem-windows-x86_64-part-mpv.zip",
+                "YTDugem-windows-x86_64-part-yt-dlp.zip",
+            ])
+            # A tool file of unknown origin ships with the app rather than being dropped.
+            self.assertEqual(sorted(by_asset["YTDugem-windows-x86_64-part-app.zip"]["files"]), ["YTDugem.exe", "source/src/main.rs", "tools/stray.dll"])
+            self.assertEqual(sorted(by_asset["YTDugem-windows-x86_64-part-mpv.zip"]["files"]), ["tools/d3dcompiler_43.dll", "tools/mpv.exe"])
+            every = []
+            for part in listed:
+                zip_path = out / part["asset"]
+                self.assertEqual(part["size"], zip_path.stat().st_size)
+                self.assertEqual(part["sha256"], hashlib.sha256(zip_path.read_bytes()).hexdigest())
+                with zipfile.ZipFile(zip_path) as bundle:
+                    self.assertEqual(sorted(bundle.namelist()), sorted(f"YTDugem/{f}" for f in part["files"]))
+                for name, digest in part["files"].items():
+                    self.assertEqual(digest, hashlib.sha256(name.encode()).hexdigest())
+                every += part["files"]
+            self.assertEqual(sorted(every), sorted(names))
 
     def test_committed_table_is_valid(self):
         tools = package.load_tools()

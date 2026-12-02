@@ -49,6 +49,10 @@ long-lived `stable` or `nightly` branches:
    - `YTDugem-windows-x86_64-setup.exe`: the installer
    - `YTDugem-windows-x86_64.zip`: the portable package
    - a `.sha256` for each (`<hash>  <file>`, as `sha256sum` prints it)
+   - `YTDugem-windows-x86_64-part-<name>.zip`: the portable package split into parts, one for
+     the app and one per bundled tool (`mpv`, `ffmpeg`, `yt-dlp`, `deno`)
+   - `YTDugem-windows-x86_64-update.json`: the list of those parts, with each part's SHA-256 and
+     size and the SHA-256 of every file in it
 5. Edit the release notes on GitHub if you want. The update dialog shows them.
 
 If the workflow fails, fix the problem on `main`, delete the tag (`git push origin :v0.2.0`,
@@ -93,6 +97,13 @@ powershell -NoProfile -File scripts/build-installer.ps1 -Test
   `scripts/package-windows.py` makes the dialog fall back to the release page.
 - The ZIP must keep its single top folder `YTDugem/` with `YTDugem.exe`, `tools/mpv.exe` and
   `tools/yt-dlp.exe` inside. The updater refuses a package without them.
+- The updater downloads only the parts whose files differ from the installed copy, and takes
+  the rest from it, so a release that leaves the tools alone costs about 13 MB instead of the
+  full 210 MB. A release without the parts list falls back to the full ZIP, and the full ZIP
+  stays on every release for manual downloads, the installer and the updaters of earlier releases.
+- The parts must together hold exactly the files of the full ZIP, under the same `YTDugem/`
+  top folder. `scripts/package-windows.py` writes both from one file list, and the publish job
+  checks each part's SHA-256 and size against the list.
 - The `.sha256` is uploaded to the same release, so it guards against a damaged or truncated
   download, not against a compromised GitHub account. Signing releases (Authenticode or minisign)
   would be the next step if that matters.
