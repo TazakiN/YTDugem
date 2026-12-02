@@ -591,6 +591,46 @@ fn a_long_error_toast_closes_from_its_cross() {
     assert!(h.state().toasts.is_empty());
 }
 
+fn library_with_account_playlists(loading: bool) -> Harness<'static, YTDugem> {
+    let mut app = app();
+    app.account = Some(Account::default());
+    app.account_playlists = Some(vec![]);
+    app.account_playlists_loading = loading;
+    app.page = Page::Library;
+    harness(app, 1440.0, 900.0)
+}
+
+#[test]
+fn reloading_account_playlists_does_not_claim_there_are_none() {
+    use egui_kittest::kittest::Queryable;
+    let h = library_with_account_playlists(true);
+    assert!(h
+        .query_by_label("No playlists in your library yet")
+        .is_none());
+    let h = library_with_account_playlists(false);
+    h.get_by_label("No playlists in your library yet");
+}
+
+#[test]
+fn add_to_playlist_waits_for_a_reload_of_account_playlists() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.account = Some(Account::default());
+    app.account_playlists = Some(vec![]);
+    app.account_playlists_loading = true;
+    app.playlist_dialog = Some(PlaylistDialog::AddTo {
+        track: Track {
+            id: "a".into(),
+            source: "https://music.youtube.com/watch?v=a".into(),
+            ..Default::default()
+        },
+    });
+    let h = harness(app, 1440.0, 900.0);
+    assert!(h
+        .query_by_label("No playlists yet. Make one and this song goes straight into it.")
+        .is_none());
+}
+
 fn wheel(h: &mut Harness<'_, YTDugem>, notches: f32) {
     h.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Line,

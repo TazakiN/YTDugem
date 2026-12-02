@@ -2260,7 +2260,10 @@ impl YTDugem {
             return;
         }
         if list.is_empty() {
-            ui.label(RichText::new("No playlists in your library yet").color(MUTED));
+            // A reload (Retry, Refresh) is not an answer yet; the spinner above says it runs.
+            if !self.account_playlists_loading {
+                ui.label(RichText::new("No playlists in your library yet").color(MUTED));
+            }
             return;
         }
         let mut open = None;
@@ -2313,6 +2316,7 @@ impl YTDugem {
         let signed_in = self.account.is_some();
         let account = self.account_playlists.clone();
         let account_error = self.account_playlists_error.is_some();
+        let account_loading = self.account_playlists_loading;
         let mut retry_account = false;
         let locals: Vec<(String, usize)> = self
             .library
@@ -2423,7 +2427,7 @@ impl YTDugem {
                         };
                         ui.add_space(4.0);
                         if items.is_empty() && locals.is_empty() {
-                            if can_use_account && account.is_none() {
+                            if can_use_account && (account.is_none() || account_loading) {
                                 ui.spinner();
                             } else if !(can_use_account && account_error) {
                                 ui.label(
