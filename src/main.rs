@@ -2,6 +2,7 @@
 
 mod auth;
 mod discord;
+mod image_cache;
 mod integrations;
 mod model;
 mod playback_check;

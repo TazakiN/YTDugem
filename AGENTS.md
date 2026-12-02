@@ -28,6 +28,7 @@
 - `src/model.rs`: shared data models.
 - `src/widgets.rs`: shared native controls, icons, and seek/volume sliders.
 - `src/integrations.rs`: system media controls.
+- `src/image_cache.rs`: disk-cached loader for web thumbnails and artwork (`https://` images).
 - `src/update.rs` and `src/ui/updater.rs`: GitHub release check and in-place update of the portable ZIP (see `docs/RELEASING.md`).
 - `src/playback_check.rs`: audio checks using the same engine as the GUI.
 - `scripts/`: packaging, installation, and smoke tests. `dist/` and `target/` contain build outputs.
