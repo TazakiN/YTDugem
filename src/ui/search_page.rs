@@ -33,6 +33,15 @@ impl YTDugem {
             },
             26.0,
         ));
+        if let Some(e) = self.search_error.clone() {
+            ui.add_space(28.0);
+            ui.label("Could not search. Check your connection or account.");
+            ui.label(RichText::new(e).color(MUTED));
+            if ui.button("Retry").clicked() {
+                self.run_search(self.submitted_query.clone());
+            }
+            return;
+        }
         let songs = self.results.clone();
         let Some(top) = top_result(&self.artists.results, &songs) else {
             // Nothing yet (or no matches): the playlists, if any, and the list's own message.
