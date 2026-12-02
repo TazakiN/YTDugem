@@ -1164,3 +1164,104 @@ fn queueing_from_a_song_menu_says_so() {
     assert_eq!(h.state().library.queue.len(), 1);
     assert_eq!(h.state().toasts.len(), 1);
 }
+
+#[test]
+fn accessible_settings_switch_toggles_by_its_name() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.navigate(Page::Settings);
+    app.settings_query = "Record listening".into();
+    let before = app.library.record_stats;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_role_and_label(egui::Role::CheckBox, "Record listening stats")
+        .click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.record_stats, !before);
+}
+
+#[test]
+fn accessible_account_menu_signs_out_by_name() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = signed_in();
+    h.get_by_role_and_label(egui::Role::Button, "Account")
+        .click();
+    h.run_steps(2);
+    h.get_by_label("Sign out").click();
+    h.run_steps(2);
+    assert!(h.state().confirm_sign_out);
+    assert!(
+        h.state().account.is_some(),
+        "only asked, nothing signed out"
+    );
+}
+
+#[test]
+fn accessible_account_menu_offers_sign_in_when_signed_out() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(app(), 1440.0, 900.0);
+    h.get_by_role_and_label(egui::Role::Button, "Account")
+        .click();
+    h.run_steps(2);
+    h.get_by_label("Sign in");
+}
+
+#[test]
+fn accessible_switch_account_rows_have_names() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.account = Some(Account {
+        name: "Sunny".into(),
+        ..Default::default()
+    });
+    app.account_playlists = Some(vec![]);
+    app.channels = vec![
+        auth::Channel {
+            name: "Sunny".into(),
+            email: "sunny@example.com".into(),
+            ..Default::default()
+        },
+        auth::Channel {
+            name: "Sunny Covers".into(),
+            handle: "@sunnycovers".into(),
+            account_index: 1,
+            ..Default::default()
+        },
+    ];
+    app.switch_account = true;
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_role_and_label(egui::Role::Button, "Sunny sunny@example.com");
+    h.get_by_role_and_label(egui::Role::Button, "Sunny Covers @sunnycovers");
+}
+
+#[test]
+fn accessible_palette_rows_have_names() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.palette_open = true;
+    app.palette_query = "dewa".into();
+    app.palette_suggestions = vec!["dewa 19".into(), "dewa 19 kangen".into()];
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_role_and_label(egui::Role::ListItem, "dewa 19");
+    h.get_by_role_and_label(egui::Role::ListItem, "dewa 19 kangen");
+}
+
+#[test]
+fn accessible_player_bar_controls_have_names() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.current = Some(track(0));
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_role_and_label(egui::Role::Slider, "Seek playback position");
+    h.get_by_role_and_label(egui::Role::Button, "Open Now Playing")
+        .click();
+    h.run_steps(2);
+    assert!(h.state().expanded);
+}
+
+#[test]
+fn accessible_queue_rows_have_names() {
+    use egui_kittest::kittest::Queryable;
+    let h = queue_pane((0..3).map(track).collect());
+    assert_eq!(h.query_all_by_label("Reorder").count(), 3);
+    assert_eq!(h.query_all_by_label("Remove from queue").count(), 3);
+}
