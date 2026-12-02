@@ -610,7 +610,7 @@ pub struct MoodGenreSection {
     pub items: Vec<MoodGenre>,
 }
 /// A mood or genre button and the exact browse request it stands for (upstream `MoodGenre`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub struct MoodGenre {
     pub title: String,
     pub browse_id: String,

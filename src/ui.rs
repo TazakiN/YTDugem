@@ -56,6 +56,8 @@ const TOAST_TEXT_WIDTH: f32 = 280.0;
 const ERROR_REPEAT_QUIET: Duration = Duration::from_secs(60);
 /// At most this many errors stay on screen until clicked; more of them hide on their own.
 const MAX_STICKY_ERRORS: usize = 5;
+/// Songs skipped for failing to play, one after another, before playback stops instead.
+const MAX_FAILED_IN_A_ROW: u32 = 3;
 const TOP_BAR_HEIGHT: f32 = 64.0;
 /// The top bar's search field at its widest.
 const SEARCH_WIDTH: f32 = 560.0;
@@ -65,14 +67,16 @@ const CONTENT_WIDTH: f32 = 1240.0;
 #[derive(Clone, Debug, PartialEq, Hash)]
 enum Page {
     Home,
-    Explore,
+    /// Explore's landing page or one of its sub-pages.
+    Explore(explore::View),
     Library,
-    Search,
+    /// The results of a submitted query.
+    Search(String),
     History,
     Downloads,
     Local,
     Playlist(usize),
-    Collection,
+    Collection(CollectionKey),
     Artist(String),
     /// A "See all" grid of an artist shelf.
     ArtistGrid(services::artist::BrowseTarget),
@@ -80,22 +84,41 @@ enum Page {
     /// Listening stats and the yearly Wrapped card.
     Stats,
 }
+/// The browse request behind an album or playlist page.
+#[derive(Clone, Debug, PartialEq, Hash)]
+struct CollectionKey {
+    browse_id: String,
+    params: Option<String>,
+}
+
+/// A collection or search page as it was left, so Back shows it again without a fetch.
+enum Shown {
+    Collection(Box<Collection>),
+    Search {
+        results: Vec<Track>,
+        artists: Vec<ShelfItem>,
+        playlists: Vec<ShelfItem>,
+    },
+}
+
 /// The top bar's tabs, in order.
 const TABS: [(Page, &str); 3] = [
     (Page::Home, "Home"),
-    (Page::Explore, "Explore"),
+    // Upstream `selectDestination` closes an open mood: the tab opens Explore's landing page.
+    (Page::Explore(explore::View::Main), "Explore"),
     (Page::Library, "Library"),
 ];
 
 /// The tab a page is reached from, lit while it shows; `None` for pages outside the tabs.
 fn owning_tab(page: &Page) -> Option<Page> {
     match page {
-        Page::Home | Page::Explore | Page::Library => Some(page.clone()),
+        Page::Home | Page::Library => Some(page.clone()),
+        Page::Explore(_) => Some(Page::Explore(explore::View::Main)),
         Page::History | Page::Downloads | Page::Local | Page::Playlist(_) | Page::Stats => {
             Some(Page::Library)
         }
-        Page::Search
-        | Page::Collection
+        Page::Search(_)
+        | Page::Collection(_)
         | Page::Artist(_)
         | Page::ArtistGrid(_)
         | Page::Settings => None,
@@ -248,6 +271,8 @@ pub struct YTDugem {
     loading: bool,
     page: Page,
     nav: Vec<Page>,
+    /// Snapshots of pages in `nav`, restored by Back.
+    kept: Vec<(Page, Shown)>,
     query: String,
     submitted_query: String,
     results: Vec<Track>,
@@ -271,8 +296,8 @@ pub struct YTDugem {
     artists: artist::Artists,
     collection: Option<Collection>,
     collection_request: u64,
-    /// The card a collection page was opened from, for Retry.
-    collection_item: Option<ShelfItem>,
+    /// The page `collection` holds or is loading.
+    collection_key: Option<CollectionKey>,
     /// Why the collection page could not load; shown in place of the spinner.
     collection_error: Option<String>,
     /// The last "Load more tracks" request failed; its button stays for another try.
@@ -302,7 +327,8 @@ pub struct YTDugem {
     lyrics_probe: sheet_lyrics::Probe,
     /// The "Choose lyrics provider" drawer over the player sheet.
     lyrics_sources_open: bool,
-    follow_lyrics: bool,
+    /// When the lyrics were last scrolled by hand; following the song waits for a while after.
+    lyrics_scrolled_at: Option<Instant>,
     active_lyric: Option<usize>,
     cover: Option<egui::TextureHandle>,
     backdrop: Option<live_glass::Backdrop>,
@@ -354,6 +380,19 @@ pub struct YTDugem {
     tray: Option<crate::tray::Tray>,
     #[cfg(windows)]
     hwnd: Option<isize>,
+    /// Play / pause pressed while the song was still opening: it starts paused.
+    pause_when_ready: bool,
+    /// Songs that failed to play one after another; see `playback_failed`.
+    failed_in_a_row: u32,
+    /// Sign out was chosen and waits for its confirmation.
+    confirm_sign_out: bool,
+    /// The songs the queue's Clear removed, until Undo puts them back or something is queued.
+    cleared_queue: Vec<Track>,
+    /// Where the floating bar's volume button was last drawn: the mouse wheel over it changes
+    /// the volume. Taken before the page is drawn, so the page under the bar does not scroll.
+    volume_wheel_rect: Option<Rect>,
+    /// The volume before Mute, which Unmute goes back to.
+    unmuted_volume: Option<f64>,
     /// Set by Quit (Ctrl+Q, the tray): a close that must not be turned into hide-to-tray.
     quitting: bool,
     /// `--screenshot FILE`: save the window after `SCREENSHOT_FRAMES` frames, then exit.
@@ -613,6 +652,7 @@ impl YTDugem {
             loading: false,
             page: Page::Home,
             nav: vec![],
+            kept: vec![],
             query: String::new(),
             submitted_query: String::new(),
             results: vec![],
@@ -632,7 +672,7 @@ impl YTDugem {
             artists: Default::default(),
             collection: None,
             collection_request: 0,
-            collection_item: None,
+            collection_key: None,
             collection_error: None,
             collection_more_failed: false,
             tx,
@@ -657,7 +697,7 @@ impl YTDugem {
             lyrics_request: 0,
             lyrics_probe: Default::default(),
             lyrics_sources_open: false,
-            follow_lyrics: true,
+            lyrics_scrolled_at: None,
             active_lyric: None,
             cover: None,
             backdrop: None,
@@ -698,6 +738,12 @@ impl YTDugem {
             tray: None,
             #[cfg(windows)]
             hwnd: None,
+            pause_when_ready: false,
+            failed_in_a_row: 0,
+            confirm_sign_out: false,
+            cleared_queue: Vec::new(),
+            volume_wheel_rect: None,
+            unmuted_volume: None,
             quitting: false,
             screenshot: None,
             screenshot_requested: false,
@@ -840,15 +886,90 @@ impl YTDugem {
             || self.playlist_dialog.is_some()
             || self.delete_download.is_some()
             || self.stats.confirm_clear
+            || self.confirm_sign_out
             || self.playlist_files.export.is_some()
             || (self.updates.available.is_some() && self.updates.prompt)
     }
     fn navigate(&mut self, page: Page) {
         if self.page != page {
-            self.nav.push(self.page.clone());
-            self.page = page;
+            self.keep_shown();
+            self.nav.push(std::mem::replace(&mut self.page, page));
         }
         self.expanded = false;
+    }
+    /// Top-bar Back: the previous page, showing what it showed when it was left.
+    fn go_back(&mut self) {
+        let Some(page) = self.nav.pop() else {
+            return;
+        };
+        self.keep_shown();
+        let kept = self.kept.iter().position(|(p, _)| *p == page);
+        let kept = kept.map(|i| self.kept.swap_remove(i).1);
+        match (&page, kept) {
+            (Page::Collection(key), kept) if self.collection_key.as_ref() != Some(key) => {
+                if let Some(Shown::Collection(c)) = kept {
+                    self.collection_request += 1;
+                    self.busy = false;
+                    self.collection = Some(*c);
+                    self.collection_key = Some(key.clone());
+                    self.collection_error = None;
+                    self.collection_more_failed = false;
+                } else {
+                    self.load_collection(key.clone());
+                }
+            }
+            (Page::Search(q), kept) if *q != self.submitted_query => {
+                self.query = q.clone();
+                if let Some(Shown::Search {
+                    results,
+                    artists,
+                    playlists,
+                }) = kept
+                {
+                    self.request += 1;
+                    self.busy = false;
+                    self.submitted_query = q.clone();
+                    self.results = results;
+                    self.artists.results = artists;
+                    self.artists.playlists = playlists;
+                } else {
+                    self.run_search(q.clone());
+                }
+            }
+            _ => {}
+        }
+        self.page = page;
+        let nav = &self.nav;
+        self.kept.retain(|(p, _)| nav.contains(p));
+    }
+    /// Snapshots the open collection or search page as it is left.
+    fn keep_shown(&mut self) {
+        let shown = match &self.page {
+            Page::Collection(key) if self.collection_key.as_ref() == Some(key) => self
+                .collection
+                .clone()
+                .map(|c| Shown::Collection(Box::new(c))),
+            Page::Search(q) if *q == self.submitted_query && !self.busy => Some(Shown::Search {
+                results: self.results.clone(),
+                artists: self.artists.results.clone(),
+                playlists: self.artists.playlists.clone(),
+            }),
+            _ => None,
+        };
+        if let Some(shown) = shown {
+            let page = self.page.clone();
+            self.kept.retain(|(p, _)| *p != page);
+            self.kept.push((page, shown));
+        }
+    }
+    /// The mouse's Back button: like Esc while the player or one of its drawers is open,
+    /// otherwise the previous page.
+    fn mouse_back(&mut self, ctx: &egui::Context) {
+        if self.expanded || self.output_open || self.lyrics_sources_open {
+            self.sheet_back(ctx);
+        } else {
+            self.go_back();
+        }
     }
     fn report(&mut self, r: anyhow::Result<()>) {
         if let Err(e) = r {
@@ -911,19 +1032,22 @@ impl YTDugem {
         }
     }
     fn search(&mut self) {
-        if self.query.trim().is_empty() {
-            self.navigate(Page::Search);
+        let q = self.query.trim().to_owned();
+        if q.is_empty() {
+            self.navigate(Page::Search(self.submitted_query.clone()));
             return;
         }
+        store::remember_search(&mut self.library.recent_searches, &q);
+        self.save();
+        self.navigate(Page::Search(q.clone()));
+        self.run_search(q);
+    }
+    fn run_search(&mut self, q: String) {
         self.request += 1;
         let id = self.request;
         self.busy = true;
         self.results.clear();
-        self.submitted_query = self.query.trim().into();
-        store::remember_search(&mut self.library.recent_searches, &self.submitted_query);
-        self.save();
-        self.navigate(Page::Search);
-        let q = self.submitted_query.clone();
+        self.submitted_query = q.clone();
         self.search_artists(id, q.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -937,40 +1061,43 @@ impl YTDugem {
             if let Some(id) = item.browse_id {
                 self.open_artist(id);
             }
-        } else if let Some(id) = item.browse_id.clone() {
-            self.collection_request += 1;
-            let request = self.collection_request;
-            self.busy = true;
-            self.collection = None;
-            self.collection_item = Some(item.clone());
-            self.collection_error = None;
-            self.collection_more_failed = false;
-            self.navigate(Page::Collection);
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(Event::Collection(
-                    request,
-                    services::collection(&id, item.params.as_deref()).map_err(err),
-                ));
-            });
+        } else if let Some(browse_id) = item.browse_id {
+            let key = CollectionKey {
+                browse_id,
+                params: item.params,
+            };
+            self.navigate(Page::Collection(key.clone()));
+            self.load_collection(key);
         }
+    }
+    fn load_collection(&mut self, key: CollectionKey) {
+        self.collection_request += 1;
+        let request = self.collection_request;
+        self.busy = true;
+        self.collection = None;
+        self.collection_key = Some(key.clone());
+        self.collection_error = None;
+        self.collection_more_failed = false;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::Collection(
+                request,
+                services::collection(&key.browse_id, key.params.as_deref()).map_err(err),
+            ));
+        });
     }
     /// Ctrl+R / F5: fetches the open page again. Pages kept only on this computer have nothing
     /// to fetch.
     fn reload_page(&mut self) {
         match self.page.clone() {
             Page::Home => self.load_home(),
-            Page::Explore => self.explore.reset(),
-            Page::Search if !self.submitted_query.is_empty() => {
-                self.query = self.submitted_query.clone();
+            Page::Explore(_) => self.explore.reset(),
+            Page::Search(q) if !q.is_empty() => {
+                self.query = q;
                 self.search();
             }
             Page::Library => self.load_account_playlists(),
-            Page::Collection => {
-                if let Some(item) = self.collection_item.clone() {
-                    self.open_item(item);
-                }
-            }
+            Page::Collection(key) => self.load_collection(key),
             Page::Artist(id) => self.load_artist(id),
             Page::ArtistGrid(target) => self.reload_grid(target),
             _ => {}
@@ -1022,6 +1149,7 @@ impl YTDugem {
         self.play_request += 1;
         let id = self.play_request;
         self.loading = true;
+        self.pause_when_ready = false;
         self.player.stop();
         if !self.crossfading {
             // A track chosen by hand cuts any blend short.
@@ -1286,6 +1414,11 @@ impl YTDugem {
                 self.player = p;
                 self.library.remember(&t);
                 self.status = PlayerStatus::default();
+                if std::mem::take(&mut self.pause_when_ready) {
+                    let r = self.player.toggle();
+                    self.report(r);
+                    self.status.paused = true;
+                }
                 if let Some(fade) = &mut self.fade {
                     fade.started = Some(Instant::now());
                 } else if self.player.volume(self.library.volume).is_err() {
@@ -1298,8 +1431,28 @@ impl YTDugem {
                 self.status.paused = true;
                 self.status.ended = true;
                 self.fade = None;
-                self.toast_error(format!("Playback failed: {e}"));
+                self.playback_failed(&format!("could not be played ({e})"));
             }
+        }
+    }
+    /// The playing song failed, `why` saying how ("could not be opened"). One toast says so.
+    /// With more queued, playback moves on, so one dead link does not end an unattended queue;
+    /// after `MAX_FAILED_IN_A_ROW` failures in a row (offline, signed out) it stops instead.
+    fn playback_failed(&mut self, why: &str) {
+        self.failed_in_a_row += 1;
+        let title = self
+            .current
+            .as_ref()
+            .map_or_else(|| "The song".to_owned(), |t| format!("\"{}\"", t.title));
+        if self.failed_in_a_row < MAX_FAILED_IN_A_ROW && !self.library.queue.is_empty() {
+            self.toast_error(format!("Skipped {title}, which {why}."));
+            self.next(false);
+        } else {
+            self.failed_in_a_row = 0;
+            self.stop();
+            self.toast_error(format!(
+                "{title} {why}. Check your connection or sign-in, then try again."
+            ));
         }
     }
     fn next(&mut self, automatic: bool) {
@@ -1418,8 +1571,10 @@ impl YTDugem {
         self.explore.reset();
         self.artists.reset();
         self.collection = None;
+        self.collection_key = None;
         self.collection_error = None;
         self.collection_more_failed = false;
+        self.kept.clear();
         self.lyrics.clear();
         self.lyrics_provider.clear();
         self.lyrics_message.clear();
@@ -1595,6 +1750,8 @@ impl YTDugem {
     }
     fn toggle(&mut self) {
         if self.loading {
+            // Not playing yet: remember the choice for when it starts.
+            self.pause_when_ready = !self.pause_when_ready;
             return;
         }
         self.finish_fade();
@@ -1885,6 +2042,9 @@ impl YTDugem {
             self.playlist_error.clear();
         }
         let open = self.collection.as_ref().and_then(|c| c.playlist_id.clone());
+        // A playlist left for another page reloads on Back instead of showing the old copy.
+        self.kept
+            .retain(|(_, shown)| !matches!(shown, Shown::Collection(_)));
         match edit {
             PlaylistEdit::Created { title, seeded } => {
                 self.toast_success(if seeded {
@@ -1896,6 +2056,9 @@ impl YTDugem {
             }
             PlaylistEdit::Deleted { id } => {
                 self.toast_success("Playlist deleted");
+                let gone = format!("VL{id}");
+                self.nav
+                    .retain(|p| !matches!(p, Page::Collection(k) if k.browse_id == gone));
                 if open.as_deref() == Some(id.as_str()) {
                     self.collection = None;
                     self.page = Page::Library;
@@ -2133,7 +2296,7 @@ impl YTDugem {
         let owned = self
             .collection
             .as_ref()
-            .filter(|c| self.page == Page::Collection && c.editable)
+            .filter(|c| matches!(self.page, Page::Collection(_)) && c.editable)
             .and_then(|c| {
                 let position = c.tracks.iter().position(|t| t.id == track.id)?;
                 let has_next = position + 1 < c.tracks.len() || c.continuation.is_some();
@@ -2248,7 +2411,10 @@ impl YTDugem {
             return;
         }
         if list.is_empty() {
-            ui.label(RichText::new("No playlists in your library yet").color(MUTED));
+            // A reload (Retry, Refresh) is not an answer yet; the spinner above says it runs.
+            if !self.account_playlists_loading {
+                ui.label(RichText::new("No playlists in your library yet").color(MUTED));
+            }
             return;
         }
         let mut open = None;
@@ -2301,6 +2467,7 @@ impl YTDugem {
         let signed_in = self.account.is_some();
         let account = self.account_playlists.clone();
         let account_error = self.account_playlists_error.is_some();
+        let account_loading = self.account_playlists_loading;
         let mut retry_account = false;
         let locals: Vec<(String, usize)> = self
             .library
@@ -2411,7 +2578,7 @@ impl YTDugem {
                         };
                         ui.add_space(4.0);
                         if items.is_empty() && locals.is_empty() {
-                            if can_use_account && account.is_none() {
+                            if can_use_account && (account.is_none() || account_loading) {
                                 ui.spinner();
                             } else if !(can_use_account && account_error) {
                                 ui.label(
@@ -3886,6 +4053,46 @@ impl YTDugem {
             Err(e) => self.toast_error(format!("Sign out failed: {e:#}")),
         }
     }
+    /// Signing out deletes the saved session, and signing back in takes the browser again, so
+    /// Sign out asks first.
+    fn sign_out_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_sign_out {
+            return;
+        }
+        if self.account.is_none() {
+            self.confirm_sign_out = false;
+            return;
+        }
+        let name = self.account.as_ref().map_or("", |a| a.name.as_str());
+        let text = format!(
+            "Sign out of {}? The saved sign-in is deleted from this computer, and you will need to sign in with your browser again.",
+            if name.is_empty() { "YouTube Music" } else { name }
+        );
+        let (mut close, mut confirmed) = (false, false);
+        egui::Window::new("Sign out")
+            .collapsible(false)
+            .resizable(false)
+            .frame(widgets::dialog_card())
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.label(text);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    confirmed = widgets::action(ui, widgets::Action::Danger, "Sign out").clicked();
+                    close = widgets::action(ui, widgets::Action::Ghost, "Cancel").clicked();
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        if confirmed || close {
+            self.confirm_sign_out = false;
+        }
+        if confirmed {
+            self.sign_out();
+        }
+    }
     /// Shows a short result as a toast, as egui-notify draws it: green, blue, yellow or red.
     fn toast_success(&mut self, text: impl Into<String>) {
         self.queue_toast(ToastLevel::Success, text.into(), false);
@@ -4011,7 +4218,7 @@ impl YTDugem {
             match action {
                 AccountAction::SwitchDialog => self.switch_account = true,
                 AccountAction::Settings => self.navigate(Page::Settings),
-                AccountAction::SignOut => self.sign_out(),
+                AccountAction::SignOut => self.confirm_sign_out = true,
                 AccountAction::SignIn => self.open_sign_in(),
             }
         }
@@ -4726,8 +4933,13 @@ impl YTDugem {
                 self.status = s;
                 // Before a finished track moves on, so its last moments count.
                 self.track_listen();
-                if let Some(error) = self.player.take_error() {
+                // A failed open also rejects mpv's later commands; its own toast says enough.
+                let error = self.player.take_error();
+                if let Some(error) = error.filter(|_| !s.errored) {
                     self.toast_error(error);
+                }
+                if !s.errored && s.position > 1.0 {
+                    self.failed_in_a_row = 0;
                 }
                 if s.errored {
                     // A cached stream URL that failed must not be reused on the next try.
@@ -4738,8 +4950,7 @@ impl YTDugem {
                         self.reopened = Some((t.key().to_owned(), Instant::now()));
                         self.play(t);
                     } else {
-                        self.stop();
-                        self.toast_error("Audio could not be opened. Check your connection or sign-in, then try again.");
+                        self.playback_failed("could not be opened");
                     }
                 } else if s.ended {
                     self.next(true);
@@ -4781,6 +4992,9 @@ impl YTDugem {
         for event in self.integrations.poll() {
             match event {
                 MediaEvent::Toggle => self.toggle(),
+                // While a song opens, Play and Pause say how it starts.
+                MediaEvent::Play if self.loading => self.pause_when_ready = false,
+                MediaEvent::Pause if self.loading => self.pause_when_ready = true,
                 MediaEvent::Play if self.status.paused => self.toggle(),
                 MediaEvent::Pause if !self.status.paused => self.toggle(),
                 MediaEvent::Next => self.skip_next(),
@@ -4863,12 +5077,27 @@ impl YTDugem {
             self.previous();
         }
         if self.loading {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(t.play), egui::Sense::hover());
+            // Still opening: Play / pause chooses how it starts, shown by a play sign inside.
+            let (r, response) = ui.allocate_exact_size(Vec2::splat(t.play), egui::Sense::click());
             let spinner = t.play - 14.0;
             egui::Spinner::new()
                 .size(spinner)
                 .color(WHITE)
                 .paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(spinner)));
+            if self.pause_when_ready {
+                let sign = Rect::from_center_size(r.center(), Vec2::splat(spinner * 0.45));
+                widgets::paint(ui.painter(), Icon::Play, sign, WHITE);
+            }
+            let label = if self.pause_when_ready {
+                "Starts paused · Space to play"
+            } else {
+                "Opening · Space to start paused"
+            };
+            let response = response.on_hover_text(label);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            if response.clicked() {
+                self.toggle();
+            }
         } else if widgets::button(
             ui,
             if self.status.paused || self.current.is_none() {
@@ -4961,9 +5190,7 @@ impl YTDugem {
                     .inner
                     .clicked()
                 {
-                    if let Some(p) = self.nav.pop() {
-                        self.page = p;
-                    }
+                    self.go_back();
                 }
                 let (logo, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
                 widgets::app_icon(ui, logo);
@@ -4972,11 +5199,6 @@ impl YTDugem {
                 let current = owning_tab(&self.page);
                 for (page, label) in TABS {
                     if tab_pill(ui, label, current.as_ref() == Some(&page)).clicked() {
-                        // Upstream `selectDestination` closes an open mood: Explore opens on
-                        // its landing page.
-                        if page == Page::Explore {
-                            self.explore.view = explore::View::Main;
-                        }
                         self.navigate(page);
                     }
                 }
@@ -5131,6 +5353,29 @@ impl YTDugem {
         }
         if r.drag_stopped() || r.clicked() {
             self.save();
+        }
+    }
+    /// Set the volume (0 to 100) from the wheel or Mute, and save it.
+    fn set_volume(&mut self, volume: f64) {
+        let volume = volume.clamp(0.0, 100.0);
+        if (volume - self.library.volume).abs() < 0.01 {
+            return;
+        }
+        self.library.volume = volume;
+        if self.player.is_active() {
+            let result = self.player.volume(volume);
+            self.report(result);
+        }
+        self.save();
+    }
+    /// Mute, or go back to the volume from before Mute (half volume if there is none).
+    fn toggle_mute(&mut self) {
+        if self.library.volume > 0.0 {
+            self.unmuted_volume = Some(self.library.volume);
+            self.set_volume(0.0);
+        } else {
+            let volume = self.unmuted_volume.take().unwrap_or(50.0);
+            self.set_volume(volume);
         }
     }
     fn seekbar(&mut self, ui: &mut egui::Ui, width: f32, id: &str) {
@@ -5619,8 +5864,8 @@ impl YTDugem {
             ui.label("Could not load this page. Check your connection or account.");
             ui.label(RichText::new(e).color(MUTED));
             if ui.button("Retry").clicked() {
-                if let Some(item) = self.collection_item.clone() {
-                    self.open_item(item);
+                if let Page::Collection(key) = self.page.clone() {
+                    self.load_collection(key);
                 }
             }
         } else {
@@ -5631,11 +5876,11 @@ impl YTDugem {
     fn content(&mut self, ui: &mut egui::Ui) {
         match self.page.clone() {
             Page::Home => self.home_view(ui),
-            Page::Explore => self.explore_view(ui),
-            Page::Collection => self.collection_view(ui),
+            Page::Explore(view) => self.explore_view(ui, view),
+            Page::Collection(_) => self.collection_view(ui),
             Page::Artist(id) => self.artist_view(ui, &id),
             Page::ArtistGrid(target) => self.artist_grid_view(ui, &target),
-            Page::Search => self.search_view(ui),
+            Page::Search(_) => self.search_view(ui),
             Page::Library => {
                 ui.label(heading("Your library", 26.0));
                 ui.add_space(10.0);
@@ -5727,7 +5972,8 @@ impl YTDugem {
                 ui.label(RichText::new(format!("{} songs", p.tracks.len())).color(MUTED));
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    self.bulk_buttons(ui, &p.name, &p.tracks, None);
+                    let shown = library_view::as_shown(ui.ctx(), &p.tracks, &p.name);
+                    self.bulk_buttons(ui, &p.name, &shown, None);
                     toolbar_divider(ui);
                     if icon_action(ui, true, Icon::Edit, "Rename").clicked() {
                         self.open_playlist_dialog(PlaylistDialog::RenameLocal {
@@ -6372,6 +6618,33 @@ fn pressed_once(i: &egui::InputState, modifiers: egui::Modifiers, key: egui::Key
     })
 }
 
+/// Volume change per mouse-wheel notch.
+const VOLUME_WHEEL_STEP: f64 = 5.0;
+
+/// Wheel notches (up is positive) turned while the pointer is over `rect`. They are taken out of
+/// the input, so nothing under `rect` scrolls with them.
+fn take_wheel_over(i: &mut egui::InputState, rect: Rect) -> f32 {
+    if !i.pointer.hover_pos().is_some_and(|p| rect.contains(p)) {
+        return 0.0;
+    }
+    let notches = i
+        .events
+        .iter()
+        .map(|e| match e {
+            egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                egui::MouseWheelUnit::Line => delta.y,
+                egui::MouseWheelUnit::Point => delta.y / 50.0,
+                egui::MouseWheelUnit::Page => delta.y * 10.0,
+            },
+            _ => 0.0,
+        })
+        .sum();
+    i.events
+        .retain(|e| !matches!(e, egui::Event::MouseWheel { .. }));
+    i.smooth_scroll_delta = Vec2::ZERO;
+    notches
+}
+
 impl YTDugem {
     /// One frame of the window; `eframe::App::ui` without the frame, so tests can drive it.
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -6451,27 +6724,39 @@ impl YTDugem {
         if escape {
             self.sheet_back(ctx);
         }
-        ctx.input_mut(|i| {
-            let play = pressed_once(i, egui::Modifiers::CTRL, egui::Key::Enter);
-            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) && play && !blocked {
-                let tracks = match self.page {
-                    Page::Local => self.library.local.clone(),
-                    Page::Search => self.results.clone(),
-                    Page::Collection => self
-                        .collection
-                        .as_ref()
-                        .map(|c| c.tracks.clone())
-                        .unwrap_or_default(),
-                    _ => vec![],
-                };
-                if !tracks.is_empty() {
-                    self.start_tracks(tracks, 0, "Selection");
-                }
+        if let Some(rect) = self.volume_wheel_rect.take() {
+            let notches = ctx.input_mut(|i| take_wheel_over(i, rect));
+            if notches != 0.0 && !self.dialog_open() {
+                self.set_volume(self.library.volume + f64::from(notches) * VOLUME_WHEEL_STEP);
             }
+        }
+        if !self.dialog_open()
+            && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1))
+        {
+            self.mouse_back(ctx);
+        }
+        let play_first = ctx.input_mut(|i| {
+            let play = pressed_once(i, egui::Modifiers::CTRL, egui::Key::Enter);
             if !blocked && pressed_once(i, egui::Modifiers::NONE, egui::Key::F11) {
                 self.expanded = !self.expanded;
             }
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) && play && !blocked
         });
+        if play_first {
+            let tracks = match self.page {
+                Page::Local => library_view::as_shown(ctx, &self.library.local, "Local music"),
+                Page::Search(_) => self.results.clone(),
+                Page::Collection(_) => self
+                    .collection
+                    .as_ref()
+                    .map(|c| c.tracks.clone())
+                    .unwrap_or_default(),
+                _ => vec![],
+            };
+            if !tracks.is_empty() {
+                self.start_tracks(tracks, 0, "Selection");
+            }
+        }
         if self.expanded && !blocked {
             ctx.input(|i| {
                 for (key, pane) in [
@@ -6500,6 +6785,9 @@ impl YTDugem {
                 }
                 if !i.modifiers.any() && pressed_once(i, egui::Modifiers::NONE, egui::Key::Space) {
                     self.toggle();
+                }
+                if !i.modifiers.any() && pressed_once(i, egui::Modifiers::NONE, egui::Key::M) {
+                    self.toggle_mute();
                 }
             });
         }
@@ -6532,6 +6820,7 @@ impl YTDugem {
         self.playlist_dialog(ctx);
         self.download_delete_dialog(ctx);
         self.stats_clear_dialog(ctx);
+        self.sign_out_dialog(ctx);
         self.playlist_files_step(ctx);
         self.update_dialog(ctx);
         self.screenshot_step(ctx);
@@ -6571,7 +6860,7 @@ impl YTDugem {
                 // One scroll position per page: opening Settings from a scrolled Home page
                 // used to land halfway down it.
                 let scrolled = egui::ScrollArea::vertical()
-                    .id_salt(("page", self.page.clone(), self.explore_scroll_key()))
+                    .id_salt(("page", self.page.clone()))
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         // Centred, at most CONTENT_WIDTH wide.
@@ -7148,17 +7437,27 @@ fn draw_image(ui: &mut egui::Ui, url: &str, r: Rect, texture: Option<&egui::Text
             .corner_radius(8.0)
             .paint_at(ui, r);
     } else if url.starts_with("https://") {
-        web_image(web_uri())
+        let image = web_image(web_uri())
             .fit_to_exact_size(r.size())
-            .corner_radius(8.0)
-            .paint_at(ui, r);
+            .corner_radius(8.0);
+        // egui paints a failed picture as a red warning sign; it gets the plain cover instead.
+        if image.load_for_size(ui.ctx(), r.size()).is_err() {
+            placeholder_cover(ui, r);
+        } else {
+            image.paint_at(ui, r);
+        }
     } else {
-        ui.painter()
-            .rect_filled(r, 8.0, Color32::from_rgb(51, 53, 48));
-        // The shorter side: a 16:9 card shrunk by its width would turn inside out.
-        let inset = r.width().min(r.height()) * 0.3;
-        widgets::paint(ui.painter(), Icon::Logo, r.shrink(inset), MUTED);
+        placeholder_cover(ui, r);
     }
+}
+
+/// The cover drawn where there is no picture: the app's logo on a dark tile.
+fn placeholder_cover(ui: &egui::Ui, r: Rect) {
+    ui.painter()
+        .rect_filled(r, 8.0, Color32::from_rgb(51, 53, 48));
+    // The shorter side: a 16:9 card shrunk by its width would turn inside out.
+    let inset = r.width().min(r.height()) * 0.3;
+    widgets::paint(ui.painter(), Icon::Logo, r.shrink(inset), MUTED);
 }
 
 /// How long a web picture stays loaded after it was last drawn.
@@ -8219,6 +8518,63 @@ mod stale_result_tests {
         assert_eq!(ids, ["a", "b", "a", "c"]);
     }
 
+    fn local(name: &str) -> Track {
+        Track {
+            id: name.into(),
+            title: name.into(),
+            source: format!("/nonexistent-ytdugem-test/{name}.flac"),
+            ..Default::default()
+        }
+    }
+
+    fn fail_current(app: &mut YTDugem) {
+        let t = app.current.clone().unwrap();
+        deliver(app, Event::Playing(app.play_request, t, Err("gone".into())));
+    }
+
+    fn toasts(app: &YTDugem) -> Vec<&str> {
+        app.toast_queue.iter().map(|t| t.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_song_that_cannot_play_is_skipped_with_one_toast() {
+        let mut app = app();
+        app.current = Some(local("a"));
+        app.library.queue = vec![local("b"), local("c")];
+        fail_current(&mut app);
+        assert_eq!(app.current.as_ref().map(|t| t.title.as_str()), Some("b"));
+        assert_eq!(
+            toasts(&app),
+            ["Skipped \"a\", which could not be played (gone)."]
+        );
+    }
+
+    #[test]
+    fn failures_in_a_row_stop_instead_of_running_through_the_queue() {
+        let mut app = app();
+        app.current = Some(local("a"));
+        app.library.queue = (0..5).map(|i| local(&format!("q{i}"))).collect();
+        for _ in 0..MAX_FAILED_IN_A_ROW {
+            fail_current(&mut app);
+        }
+        assert_eq!(app.library.queue.len(), 3, "two skipped, then it stopped");
+        assert!(app.status.ended);
+        assert_eq!(toasts(&app).len(), 3);
+        assert!(toasts(&app)[2].ends_with("Check your connection or sign-in, then try again."));
+    }
+
+    #[test]
+    fn a_failure_with_nothing_queued_stops_with_one_toast() {
+        let mut app = app();
+        app.current = Some(local("a"));
+        fail_current(&mut app);
+        assert!(app.status.ended);
+        assert_eq!(
+            toasts(&app),
+            ["\"a\" could not be played (gone). Check your connection or sign-in, then try again."]
+        );
+    }
+
     #[test]
     fn skip_next_with_nothing_queued_keeps_the_song() {
         let mut app = app();
@@ -8445,5 +8801,34 @@ mod stale_result_tests {
         assert!(!app.translating);
         deliver(&mut app, Event::Translated(5, Err("late".into())));
         assert!(app.toast_queue.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    /// The text painted when drawing a cover from `url` that cannot load.
+    fn painted_text(url: &str) -> String {
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let r = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::splat(120.0));
+            draw_image(ui, url, r, None);
+        });
+        let mut output = output;
+        output.textures_delta.clear();
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                text.push_str(t.galley.text());
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_cover_that_fails_to_load_shows_no_warning_sign() {
+        let text = painted_text("https://example.invalid/cover.jpg");
+        assert!(!text.contains('⚠'), "painted {text:?}");
     }
 }
