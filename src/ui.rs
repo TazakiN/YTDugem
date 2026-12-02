@@ -857,6 +857,21 @@ impl YTDugem {
         }
         self.expanded = false;
     }
+    /// The top bar's Back: the page shown before this one.
+    fn go_back(&mut self) {
+        if let Some(p) = self.nav.pop() {
+            self.page = p;
+        }
+    }
+    /// The mouse's Back button: like Esc while the player or one of its drawers is open,
+    /// otherwise the previous page.
+    fn mouse_back(&mut self, ctx: &egui::Context) {
+        if self.expanded || self.output_open || self.lyrics_sources_open {
+            self.sheet_back(ctx);
+        } else {
+            self.go_back();
+        }
+    }
     fn report(&mut self, r: anyhow::Result<()>) {
         if let Err(e) = r {
             self.toast_error(format!("{e:#}"));
@@ -2717,6 +2732,11 @@ impl YTDugem {
     fn tray_step(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
         {
+            if crate::tray::take_show_request() {
+                if let Some(hwnd) = self.hwnd {
+                    crate::tray::restore_window(hwnd);
+                }
+            }
             let Some(tray) = self.tray.as_mut() else {
                 return;
             };
@@ -4953,9 +4973,7 @@ impl YTDugem {
                     .inner
                     .clicked()
                 {
-                    if let Some(p) = self.nav.pop() {
-                        self.page = p;
-                    }
+                    self.go_back();
                 }
                 let (logo, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
                 widgets::app_icon(ui, logo);
@@ -6481,6 +6499,11 @@ impl YTDugem {
             if notches != 0.0 && !self.dialog_open() {
                 self.set_volume(self.library.volume + f64::from(notches) * VOLUME_WHEEL_STEP);
             }
+        }
+        if !self.dialog_open()
+            && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1))
+        {
+            self.mouse_back(ctx);
         }
         ctx.input_mut(|i| {
             let play = pressed_once(i, egui::Modifiers::CTRL, egui::Key::Enter);
