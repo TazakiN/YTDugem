@@ -354,6 +354,8 @@ pub struct YTDugem {
     tray: Option<crate::tray::Tray>,
     #[cfg(windows)]
     hwnd: Option<isize>,
+    /// The songs the queue's Clear removed, until Undo puts them back or something is queued.
+    cleared_queue: Vec<Track>,
     /// Set by Quit (Ctrl+Q, the tray): a close that must not be turned into hide-to-tray.
     quitting: bool,
     /// `--screenshot FILE`: save the window after `SCREENSHOT_FRAMES` frames, then exit.
@@ -698,6 +700,7 @@ impl YTDugem {
             tray: None,
             #[cfg(windows)]
             hwnd: None,
+            cleared_queue: Vec::new(),
             quitting: false,
             screenshot: None,
             screenshot_requested: false,
