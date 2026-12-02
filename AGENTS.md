@@ -54,6 +54,8 @@ Run `cargo ci` from the project root. It runs the same sequence as CI:
 cargo fmt --all --check
 cargo clippy --workspace --locked -- -D warnings
 cargo test --workspace --locked
+python scripts/test-package-windows.py   # skipped when no Python is found
+python scripts/test-update-runtime.py
 cargo build --release --locked
 ```
 
