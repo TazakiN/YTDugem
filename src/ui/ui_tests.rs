@@ -563,9 +563,17 @@ fn sign_in_backdrop_click_closes_an_idle_dialog() {
 /// A long error once ran off the window's left edge with no cross, so it never went away.
 #[test]
 fn a_long_error_toast_closes_from_its_cross() {
+    // egui-notify draws the cross as "❌", which Windows has in Segoe UI Emoji; the harness
+    // panics on a glyph no font has, so a system without an emoji font cannot draw this.
+    if !font_definitions().font_data.contains_key("emoji") {
+        eprintln!("no emoji font installed; skipping");
+        return;
+    }
     let mut app = app();
     app.toast_error(
-        "request failed (https://music.youtube.com/youtubei/v1/browse?prettyPrint=false):          connection error: peer closed connection without sending TLS close_notify:          https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof",
+        "request failed (https://music.youtube.com/youtubei/v1/browse?prettyPrint=false): \
+         connection error: peer closed connection without sending TLS close_notify: \
+         https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof",
     );
     let mut h = harness(app, 1440.0, 900.0);
     h.run_steps(30);
