@@ -60,3 +60,5 @@ jobs:
           path: |
             dist/YTDugem-windows-x86_64.zip
             dist/YTDugem-windows-x86_64-setup.exe
+            dist/YTDugem-windows-x86_64-update.json
+            dist/YTDugem-windows-x86_64-part-*.zip

@@ -20,6 +20,7 @@ DIST = ROOT / "dist"
 TOOLS = DIST / "tools"
 EXECUTABLES = ("mpv.exe", "yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "deno.exe")
 TOOLS_TABLE = Path(__file__).with_name("runtime-tools.json")
+PACKAGE = "YTDugem-windows-x86_64"
 
 
 def load_tools(path=TOOLS_TABLE):
@@ -58,6 +59,48 @@ def fetch(url, digest):
     return path
 
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def part_of(arcname, owners):
+    """The part a package file goes in: its tool's name for a file in tools, else "app"."""
+    parts = Path(arcname).parts
+    if parts[1] == "tools":
+        return owners.get(parts[2].lower(), "app")
+    return "app"
+
+
+def write_zip(output, entries):
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
+        for file, arcname in entries:
+            bundle.write(file, arcname)
+
+
+def write_parts(entries, owners, out_dir):
+    """Split the package into one ZIP per part, so the in-app updater downloads only the parts
+    whose files changed, and write the list it reads (src/update.rs `Parts`)."""
+    groups = {}
+    for file, arcname in entries:
+        groups.setdefault(part_of(arcname, owners), []).append((file, arcname))
+    listed = []
+    for name in sorted(groups):
+        asset = f"{PACKAGE}-part-{name}.zip"
+        write_zip(out_dir / asset, groups[name])
+        listed.append({
+            "asset": asset,
+            "sha256": sha256_file(out_dir / asset),
+            "size": (out_dir / asset).stat().st_size,
+            "files": {Path(arcname).relative_to("YTDugem").as_posix(): sha256_file(file) for file, arcname in groups[name]},
+        })
+    (out_dir / f"{PACKAGE}-update.json").write_text(json.dumps({"parts": listed}, indent=1) + "\n")
+    return listed
+
+
 def windows_binary(root, is_windows):
     release = root / "target/release/ytdugem.exe"
     cross = root / "target/x86_64-pc-windows-gnu/release/ytdugem.exe"
@@ -85,12 +128,15 @@ def main():
     TOOLS.mkdir(parents=True, exist_ok=True)
     tools = load_tools()
     manifest = {}
+    # Which tool each file in tools came from, by lower-case file name.
+    owners = {}
     for name, entry in tools.items():
         url, digest = asset_url(entry), entry["sha256"]
         archive = fetch(url, digest)
         manifest[name] = {"url": url, "sha256": digest}
         if archive.suffix == ".exe":
             shutil.copy2(archive, TOOLS / archive.name)
+            owners[archive.name.lower()] = name
             continue
         extracted = CACHE / (archive.stem + "-extracted")
         extracted.mkdir(exist_ok=True)
@@ -104,6 +150,7 @@ def main():
                 continue
             if path.name.lower() in EXECUTABLES or path.suffix.lower() == ".dll":
                 shutil.copy2(path, TOOLS / path.name)
+                owners[path.name.lower()] = name
             elif path.suffix.lower() in (".txt", ".md") or "license" in path.name.lower() or "copyright" in path.name.lower():
                 dest = DIST / "third-party" / name / path.relative_to(extracted)
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -124,20 +171,25 @@ def main():
         "Runtime versions/checksums: runtime-sources.json. YTDugem source: source/.\n"
         + source_lines(tools)
     )
-    output = DIST / "YTDugem-windows-x86_64.zip"
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
-        for item in ("YTDugem.exe", "LICENSE", "NOTICE", "START-HERE.txt", "runtime-sources.json", "tools", "third-party"):
-            path = DIST / item
-            for file in ([path] if path.is_file() else path.rglob("*")):
-                if file.is_file():
-                    if item == "tools" and file.suffix.lower() == ".exe" and file.name.lower() not in EXECUTABLES:
-                        continue
-                    bundle.write(file, Path("YTDugem") / file.relative_to(DIST))
-        for item in ("Cargo.toml", "Cargo.lock", "build.rs", "README.md", "AGENTS.md", "LICENSE", "docs", "src", "assets", "scripts", "packaging", "xtask", ".cargo", "NOTICE", "CONTRIBUTING.md"):
-            path = ROOT / item
-            for file in ([path] if path.is_file() else path.rglob("*")):
-                if file.is_file() and not {"__pycache__", "target"} & set(file.relative_to(ROOT).parts):
-                    bundle.write(file, Path("YTDugem/source") / file.relative_to(ROOT))
+    entries = []
+    for item in ("YTDugem.exe", "LICENSE", "NOTICE", "START-HERE.txt", "runtime-sources.json", "tools", "third-party"):
+        path = DIST / item
+        for file in ([path] if path.is_file() else path.rglob("*")):
+            if file.is_file():
+                if item == "tools" and file.suffix.lower() == ".exe" and file.name.lower() not in EXECUTABLES:
+                    continue
+                entries.append((file, (Path("YTDugem") / file.relative_to(DIST)).as_posix()))
+    for item in ("Cargo.toml", "Cargo.lock", "build.rs", "README.md", "AGENTS.md", "LICENSE", "docs", "src", "assets", "scripts", "packaging", "xtask", ".cargo", "NOTICE", "CONTRIBUTING.md"):
+        path = ROOT / item
+        for file in ([path] if path.is_file() else path.rglob("*")):
+            if file.is_file() and not {"__pycache__", "target"} & set(file.relative_to(ROOT).parts):
+                entries.append((file, (Path("YTDugem/source") / file.relative_to(ROOT)).as_posix()))
+    output = DIST / f"{PACKAGE}.zip"
+    write_zip(output, entries)
+    for stale in DIST.glob(f"{PACKAGE}-part-*.zip"):
+        stale.unlink()
+    for part in write_parts(entries, owners, DIST):
+        print(f"Update part: {part['asset']} ({part['size'] / 1e6:.1f} MB)", flush=True)
     print("Portable package:", output, flush=True)
     print("Bundled tools:", ", ".join(EXECUTABLES), flush=True)
 

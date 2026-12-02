@@ -62,6 +62,18 @@ jobs:
             sha256sum "$file" > "$file.sha256"
           done
           cat ./*.sha256
+      - name: Update parts
+        working-directory: dist
+        run: |
+          # The in-app updater downloads only the parts that changed (src/update.rs `Parts`).
+          test -f YTDugem-windows-x86_64-update.json || { echo "::error::Missing the update parts list"; exit 1; }
+          python3 - <<'PY'
+          import hashlib, json
+          for part in json.load(open("YTDugem-windows-x86_64-update.json"))["parts"]:
+              data = open(part["asset"], "rb").read()
+              assert hashlib.sha256(data).hexdigest() == part["sha256"], part["asset"]
+              assert len(data) == part["size"], part["asset"]
+          PY
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -72,4 +84,5 @@ jobs:
           gh release create "$tag" \
             dist/YTDugem-windows-x86_64-setup.exe dist/YTDugem-windows-x86_64-setup.exe.sha256 \
             dist/YTDugem-windows-x86_64.zip dist/YTDugem-windows-x86_64.zip.sha256 \
+            dist/YTDugem-windows-x86_64-update.json dist/YTDugem-windows-x86_64-part-*.zip \
             "${flags[@]}"
