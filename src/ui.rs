@@ -7086,9 +7086,27 @@ fn nonempty_or<'a>(s: &'a str, fallback: &'a str) -> &'a str {
 }
 
 fn draw_image(ui: &mut egui::Ui, url: &str, r: Rect, texture: Option<&egui::TextureHandle>) {
-    // Off-screen cards (long shelves, scrolled lists) would otherwise all download and decode
-    // at once; egui 0.31 decodes on the GUI thread, so only load what is actually shown.
+    // A few shared buckets so rows and cards reuse one cached download each.
+    let web_uri = || {
+        let px = r.width().max(r.height()) * ui.ctx().pixels_per_point();
+        let px = if px <= 120.0 {
+            120
+        } else if px <= 240.0 {
+            240
+        } else {
+            544
+        };
+        artwork_at(url, px)
+    };
+    // Off-screen cards (long shelves, scrolled lists) would otherwise all download at once, so
+    // only pictures within a screen of the window start loading, and only shown ones are drawn.
     if !ui.is_rect_visible(r) {
+        let near = ui.ctx().content_rect();
+        let near = near.expand2(near.size());
+        let textured = texture.is_some() && !live_glass::twin_pass(ui.ctx());
+        if !textured && url.starts_with("https://") && near.intersects(r) {
+            let _ = web_image(web_uri()).load_for_size(ui.ctx(), r.size());
+        }
         return;
     }
     // The window's own textures are unknown to Liquid Glass's twin pass; it loads `url` instead.
@@ -7098,16 +7116,7 @@ fn draw_image(ui: &mut egui::Ui, url: &str, r: Rect, texture: Option<&egui::Text
             .corner_radius(8.0)
             .paint_at(ui, r);
     } else if url.starts_with("https://") {
-        // A few shared buckets so rows and cards reuse one cached download each.
-        let px = r.width().max(r.height()) * ui.ctx().pixels_per_point();
-        let px = if px <= 120.0 {
-            120
-        } else if px <= 240.0 {
-            240
-        } else {
-            544
-        };
-        web_image(artwork_at(url, px))
+        web_image(web_uri())
             .fit_to_exact_size(r.size())
             .corner_radius(8.0)
             .paint_at(ui, r);
@@ -7420,6 +7429,7 @@ fn build_font_definitions() -> egui::FontDefinitions {
 
 fn configure_style(ctx: &egui::Context, theme: store::Theme) {
     egui_extras::install_image_loaders(ctx);
+    crate::image_cache::install(ctx);
     // Once a picture is on the GPU, drop its downloaded bytes and decoded pixels.
     ctx.options_mut(|o| o.reduce_texture_memory = true);
     ctx.set_fonts(font_definitions());
