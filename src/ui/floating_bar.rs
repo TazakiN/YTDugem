@@ -222,6 +222,9 @@ impl YTDugem {
             ui.make_persistent_id("floating-open-player"),
             egui::Sense::click(),
         );
+        open.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, "Open Now Playing")
+        });
         if open.clone().on_hover_text("Open Now Playing").clicked() {
             self.expanded = true;
             self.tab = PlayerPane::Main;
@@ -315,6 +318,9 @@ impl YTDugem {
         let response = response.on_hover_text("Seek playback position");
         // While dragging, the line follows the pointer rather than mpv's lagging position.
         let mut position = self.seek_drag.map_or(self.status.position, |(p, _)| p);
+        response.widget_info(|| {
+            egui::WidgetInfo::slider(duration > 0.0, position, "Seek playback position")
+        });
         if duration > 0.0 && (response.clicked() || response.dragged()) {
             if let Some(pos) = response.interact_pointer_pos() {
                 let target = seek_target(pos.x, hit.left(), hit.right(), duration);

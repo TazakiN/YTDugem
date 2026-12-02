@@ -228,6 +228,7 @@ impl YTDugem {
                     egui::Sense::drag(),
                 )
                 .on_hover_cursor(egui::CursorIcon::Grab);
+            handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Reorder"));
             events.dragging = handle.dragged();
             events.drag_stopped = handle.drag_stopped();
             handle_active = handle.dragged();
@@ -260,9 +261,11 @@ impl YTDugem {
             Pos2::new(rect.right() - 22.0, rect.center().y),
             Vec2::splat(34.0),
         );
+        let label = if current { "Skip" } else { "Remove from queue" };
         let x = ui
             .interact(close, base.with("remove"), egui::Sense::click())
-            .on_hover_text(if current { "Skip" } else { "Remove from queue" });
+            .on_hover_text(label);
+        x.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
         widgets::paint(
             ui.painter(),
             Icon::Close,

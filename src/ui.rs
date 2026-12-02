@@ -3026,7 +3026,7 @@ impl YTDugem {
                 "Opens this project. {song_name}, {artist_name} and {album_name} are filled in."
             };
             setting_row(ui, rows[4 + i], subtitle, |ui| {
-                changed |= toggle_switch(ui, &mut card.buttons[i]).changed();
+                changed |= toggle_switch(ui, &mut card.buttons[i], rows[4 + i]).changed();
                 ui.add_space(8.0);
                 changed |= ui
                     .add_enabled(
@@ -3876,6 +3876,9 @@ impl YTDugem {
                                 Vec2::new(ui.available_width(), 34.0),
                                 egui::Sense::click(),
                             );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::ListItem, true, suggestion)
+                            });
                             let lit = self.palette_selected == Some(i) || response.hovered();
                             if lit {
                                 ui.painter()
@@ -4175,6 +4178,7 @@ impl YTDugem {
     /// the settings and the sign-in (Meiro `accountButton`).
     fn account_button(&mut self, ui: &mut egui::Ui) {
         let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Account"));
         let popup = ui.make_persistent_id("account-menu");
         let open = egui::Popup::is_id_open(ui.ctx(), popup);
         if response.hovered() || open {
@@ -6522,6 +6526,10 @@ fn account_row(ui: &mut egui::Ui, account: &auth::Channel, enabled: bool, curren
             egui::Sense::hover()
         },
     );
+    row.widget_info(|| {
+        let name = format!("{} {}", account.label(), account.detail());
+        egui::WidgetInfo::selected(egui::Role::Button, enabled, current, name.trim())
+    });
     let fill = if current || (row.hovered() && enabled) {
         16
     } else {
@@ -7038,7 +7046,7 @@ fn setting_row(
 fn toggle_row(ui: &mut egui::Ui, title: &str, subtitle: &str, on: &mut bool) -> bool {
     let mut changed = false;
     let label = setting_row(ui, title, subtitle, |ui| {
-        changed |= toggle_switch(ui, on).clicked();
+        changed |= toggle_switch(ui, on, title).clicked();
     });
     if label.clicked() {
         *on = !*on;
@@ -7050,13 +7058,13 @@ fn toggle_row(ui: &mut egui::Ui, title: &str, subtitle: &str, on: &mut bool) -> 
     changed
 }
 
-fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), egui::Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, ""));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, label));
     let t = ui.ctx().animate_bool(response.id, *on);
     let track = if *on {
         Color32::from_gray(236)
