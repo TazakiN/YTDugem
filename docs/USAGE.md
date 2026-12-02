@@ -130,6 +130,7 @@ HTTP errors, geoblocks and rate limits can stop any individual source from worki
 | Ctrl+Enter | Play the first local, search or collection result |
 | Space | Play/pause (not while typing or in a dialog) |
 | Alt+Left / Alt+Right | Previous / next |
+| Mouse Back button | Back to the previous page; closes the expanded player (or its open pane) first |
 | F11 | Open or close the expanded player |
 | L / Q | Lyrics / queue in expanded mode |
 | Esc | Close |

@@ -590,3 +590,48 @@ fn a_long_error_toast_closes_from_its_cross() {
     h.run_steps(60);
     assert!(h.state().toasts.is_empty());
 }
+
+fn mouse_back(h: &mut Harness<'_, YTDugem>) {
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: egui::Pos2::new(700.0, 400.0),
+            button: egui::PointerButton::Extra1,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(2);
+}
+
+#[test]
+fn mouse_back_returns_to_the_previous_page() {
+    let mut app = app();
+    let home = app.page.clone();
+    app.navigate(Page::Local);
+    let mut h = harness(app, 1440.0, 900.0);
+    mouse_back(&mut h);
+    assert_eq!(h.state().page, home);
+    assert!(h.state().nav.is_empty());
+}
+
+#[test]
+fn mouse_back_closes_the_player_sheet_before_leaving_the_page() {
+    let mut app = app();
+    app.navigate(Page::Local);
+    app.expanded = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.run_steps(30);
+    mouse_back(&mut h);
+    assert!(!h.state().expanded);
+    assert_eq!(h.state().page, Page::Local, "the page stays");
+}
+
+#[test]
+fn mouse_back_leaves_a_dialog_alone() {
+    let mut app = app();
+    app.navigate(Page::Local);
+    app.stats.confirm_clear = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    mouse_back(&mut h);
+    assert_eq!(h.state().page, Page::Local);
+}
