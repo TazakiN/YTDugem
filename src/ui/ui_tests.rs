@@ -559,3 +559,26 @@ fn sign_in_backdrop_click_closes_an_idle_dialog() {
     click_at(&mut h, egui::pos2(40.0, 450.0));
     assert!(!h.state().sign_in.open);
 }
+
+/// A long error once ran off the window's left edge with no cross, so it never went away.
+#[test]
+fn a_long_error_toast_closes_from_its_cross() {
+    let mut app = app();
+    app.toast_error(
+        "request failed (https://music.youtube.com/youtubei/v1/browse?prettyPrint=false):          connection error: peer closed connection without sending TLS close_notify:          https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof",
+    );
+    let mut h = harness(app, 1440.0, 900.0);
+    h.run_steps(30);
+    assert_eq!(h.state().toasts.len(), 1);
+    // The cross sits at the wrapped toast's right edge, below the top bar.
+    let cross = egui::Pos2::new(1400.0, 170.0);
+    h.hover_at(cross);
+    h.event(egui::Event::PointerButton {
+        pos: cross,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(60);
+    assert!(h.state().toasts.is_empty());
+}
