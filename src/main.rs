@@ -62,10 +62,18 @@ fn main() -> eframe::Result {
         );
     }
     let after_update = args.iter().any(|s| s == update::AFTER_UPDATE);
-    let (_instance, startup_warning) = lock_instance(after_update).map_err(|e| {
-        show_fatal(&format!("{e:#}"));
-        eframe::Error::AppCreation(e.into())
-    })?;
+    let (_instance, startup_warning) = match lock_instance(after_update) {
+        Ok(locked) => locked,
+        // Already running, perhaps hidden in the tray: show that window instead.
+        #[cfg(windows)]
+        Err(_) if !after_update && tray::show_running(&store::data_path()) => return Ok(()),
+        Err(e) => {
+            show_fatal(&format!("{e:#}"));
+            return Err(eframe::Error::AppCreation(e.into()));
+        }
+    };
+    #[cfg(windows)]
+    tray::listen_for_second_launch(&store::data_path());
     update::cleanup();
     auth::sweep_leftovers();
     // So the first track played starts without waiting for mpv to launch.
