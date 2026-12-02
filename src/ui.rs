@@ -3893,7 +3893,9 @@ impl YTDugem {
             let toast = match queued.level {
                 ToastLevel::Success => self.toasts.success(text),
                 ToastLevel::Warning => self.toasts.warning(text),
-                ToastLevel::Error => self.toasts.error(text),
+                // egui-notify's error icon is the full-width "！", which only CJK fonts have;
+                // without one, egui draws an empty box (or, in tests, panics).
+                ToastLevel::Error => self.toasts.custom(text, "!".into(), ERROR),
                 _ => self.toasts.info(text),
             };
             // egui-notify makes errors without a cross, which left a lasting one unclosable.
