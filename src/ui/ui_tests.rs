@@ -118,8 +118,30 @@ fn search_app() -> YTDugem {
     app.artists.playlists = (0..6)
         .map(|i| item("Dewa 19 Hits", "Playlist • Fans", i))
         .collect();
-    app.page = Page::Search;
+    app.page = Page::Search("dewa 19".into());
     app
+}
+
+fn album(n: usize) -> (CollectionKey, Collection) {
+    let key = CollectionKey {
+        browse_id: format!("MPREb_album{n}"),
+        params: None,
+    };
+    let collection = Collection {
+        title: format!("Album {n}"),
+        tracks: vec![track(n)],
+        is_album: true,
+        ..Default::default()
+    };
+    (key, collection)
+}
+
+/// Opens album `n` as if its page had loaded, without fetching it.
+fn show_album(app: &mut YTDugem, n: usize) {
+    let (key, collection) = album(n);
+    app.navigate(Page::Collection(key.clone()));
+    app.collection_key = Some(key);
+    app.collection = Some(collection);
 }
 
 fn harness(app: YTDugem, width: f32, height: f32) -> Harness<'static, YTDugem> {
@@ -230,10 +252,14 @@ fn library_owns_its_sub_pages_and_other_pages_light_no_tab() {
     ] {
         assert_eq!(owning_tab(&page), Some(Page::Library), "{page:?}");
     }
+    assert_eq!(
+        owning_tab(&Page::Explore(explore::View::Charts)),
+        Some(Page::Explore(explore::View::Main))
+    );
     for page in [
-        Page::Search,
+        Page::Search("x".into()),
         Page::Settings,
-        Page::Collection,
+        Page::Collection(album(1).0),
         Page::Artist("UC".into()),
     ] {
         assert_eq!(owning_tab(&page), None, "{page:?}");
@@ -262,12 +288,90 @@ fn tabs_and_library_entries_navigate() {
 fn load_failure_shows_retry_on_the_collection_page() {
     use egui_kittest::kittest::Queryable;
     let mut app = app();
-    app.page = Page::Collection;
+    app.page = Page::Collection(album(1).0);
     app.collection = None;
     app.collection_error = Some("offline".into());
     let h = harness(app, 1440.0, 900.0);
     h.get_by_label("Retry");
     assert!(h.query_by_label("Loading collection…").is_none());
+}
+
+#[test]
+fn back_returns_to_the_album_it_came_from() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    show_album(&mut app, 1);
+    show_album(&mut app, 2);
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Back").click();
+    h.run_steps(2);
+    assert_eq!(h.state().page, Page::Collection(album(1).0));
+    assert!(h.query_all_by_label("Album 1").next().is_some());
+    assert!(h.query_all_by_label("Album 2").next().is_none());
+    h.get_by_label("Back").click();
+    h.run_steps(2);
+    assert_eq!(h.state().page, Page::Home);
+}
+
+#[test]
+fn back_returns_to_the_search_it_came_from() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = search_app();
+    show_album(&mut app, 1);
+    // A second search, answered.
+    app.navigate(Page::Search("kahitna".into()));
+    app.query = "kahitna".into();
+    app.submitted_query = "kahitna".into();
+    app.results = vec![track(5)];
+    app.artists.results.clear();
+    app.artists.playlists.clear();
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Back").click();
+    h.run_steps(2);
+    assert_eq!(h.state().page, Page::Collection(album(1).0));
+    h.get_by_label("Back").click();
+    h.run_steps(2);
+    let app = h.state();
+    assert_eq!(app.page, Page::Search("dewa 19".into()));
+    assert_eq!(app.submitted_query, "dewa 19");
+    assert_eq!(app.query, "dewa 19");
+    assert_eq!(app.results.len(), 12);
+    assert_eq!(app.artists.results.len(), 3);
+    assert_eq!(app.artists.playlists.len(), 6);
+}
+
+#[test]
+fn back_walks_explore_sub_pages() {
+    let mut app = app();
+    app.navigate(Page::Explore(explore::View::Main));
+    app.navigate(Page::Explore(explore::View::Charts));
+    show_album(&mut app, 1);
+    for page in [
+        Page::Explore(explore::View::Charts),
+        Page::Explore(explore::View::Main),
+        Page::Home,
+    ] {
+        app.go_back();
+        assert_eq!(app.page, page);
+    }
+}
+
+#[test]
+fn back_drops_the_answer_for_the_album_left_loading() {
+    let mut app = app();
+    show_album(&mut app, 1);
+    let (key, late) = album(2);
+    app.navigate(Page::Collection(key.clone()));
+    app.collection_request += 1;
+    app.collection_key = Some(key);
+    app.collection = None;
+    app.busy = true;
+    let stale = app.collection_request;
+    app.go_back();
+    assert!(!app.busy, "Load more must not wait on the abandoned album");
+    app.tx.send(Event::Collection(stale, Ok(late))).unwrap();
+    app.events(&egui::Context::default());
+    assert_eq!(app.collection.as_ref().unwrap().title, "Album 1");
 }
 
 #[test]
