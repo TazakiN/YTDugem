@@ -57,6 +57,19 @@ pub(super) fn filter_sort(tracks: &[Track], query: &str, sort: SortKey) -> Vec<T
     out
 }
 
+fn list_view_id(origin: &str) -> egui::Id {
+    egui::Id::unique(("list-view", origin))
+}
+
+/// `tracks` as the list named `origin` shows them, with its filter and sort, so Play, Shuffle
+/// and Ctrl+Enter act on what is on screen.
+pub(super) fn as_shown(ctx: &egui::Context, tracks: &[Track], origin: &str) -> Vec<Track> {
+    let view: ListView = ctx
+        .data(|d| d.get_temp(list_view_id(origin)))
+        .unwrap_or_default();
+    filter_sort(tracks, &view.query, view.sort)
+}
+
 impl YTDugem {
     /// A filter box and sort menu over `tracks`, then the matching rows. `recent_first` lists
     /// (History) are already newest first, so they offer no "Recently added" order.
@@ -72,7 +85,7 @@ impl YTDugem {
             self.track_list_with(ui, Vec::new(), origin, header, 0);
             return;
         }
-        let id = egui::Id::unique(("list-view", origin));
+        let id = list_view_id(origin);
         let mut view: ListView = ui.data(|d| d.get_temp(id)).unwrap_or_default();
         let default_label = if recent_first {
             "Recently played"
@@ -100,7 +113,7 @@ impl YTDugem {
                 view.query.clear();
             }
             ui.add_space(8.0);
-            ui.label(RichText::new("Sort").color(MUTED));
+            let sort_label = ui.label(RichText::new("Sort").color(MUTED));
             egui::ComboBox::from_id_salt(id.with("sort"))
                 .selected_text(label(view.sort))
                 .show_ui(ui, |ui| {
@@ -116,7 +129,9 @@ impl YTDugem {
                         }
                         ui.selectable_value(&mut view.sort, sort, label(sort));
                     }
-                });
+                })
+                .response
+                .labelled_by(sort_label.id);
         });
         ui.add_space(10.0);
         let shown = filter_sort(tracks, &view.query, view.sort);

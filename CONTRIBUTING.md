@@ -29,7 +29,7 @@ Runtime discovery checks a `tools` folder beside the executable. Without it, ins
 
 | Command | Purpose |
 |---|---|
-| `cargo ci` or `cargo xtask ci` | Same checks as CI: format check, clippy with `-D warnings`, tests, release build |
+| `cargo ci` or `cargo xtask ci` | Same checks as CI: format check, clippy with `-D warnings`, tests, the packaging script tests (skipped without Python), release build |
 | `cargo lint` | Clippy with `-D warnings` |
 | `cargo xtask package` | Builds the Windows portable ZIP through `scripts/package-windows.py`. Needs Python and 7-Zip; set `SEVENZIP` to override the 7-Zip path |
 | `cargo xtask smoke [--ui] [--playback] [--online] [--real-audio]` | Windows smoke tests against the packaged ZIP |

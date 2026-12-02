@@ -694,3 +694,354 @@ fn a_long_error_toast_closes_from_its_cross() {
     h.run_steps(60);
     assert!(h.state().toasts.is_empty());
 }
+
+fn queue_pane(queue: Vec<Track>) -> Harness<'static, YTDugem> {
+    let mut app = app();
+    app.library.queue = queue;
+    app.expanded = true;
+    app.tab = PlayerPane::Queue;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.run_steps(30);
+    h
+}
+
+#[test]
+fn a_cleared_queue_comes_back_with_undo() {
+    use egui_kittest::kittest::Queryable;
+    let queue: Vec<Track> = (0..3).map(track).collect();
+    let mut h = queue_pane(queue.clone());
+    h.get_by_label("Clear queue").click();
+    h.run_steps(2);
+    assert!(h.state().library.queue.is_empty());
+    h.get_by_label("Put back the 3 cleared songs").click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.queue, queue);
+    assert!(h.query_by_label("Put back the 3 cleared songs").is_none());
+}
+
+#[test]
+fn queueing_a_song_forgets_the_cleared_queue() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = queue_pane((0..3).map(track).collect());
+    h.get_by_label("Clear queue").click();
+    h.run_steps(2);
+    h.state_mut().library.queue.push(track(4));
+    h.run_steps(2);
+    h.state_mut().library.queue.clear();
+    h.run_steps(2);
+    assert!(h.query_by_label("Put back the 3 cleared songs").is_none());
+}
+
+#[test]
+fn play_and_ctrl_enter_see_the_list_as_filtered() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.library.local = (0..3).map(track).collect();
+    app.page = Page::Local;
+    let mut h = harness(app, 1440.0, 900.0);
+    fn filter(n: &egui_kittest::kittest::AccessKitNode<'_>) -> bool {
+        n.placeholder() == Some("Filter by title, artist or album")
+    }
+    h.get_by(filter).focus();
+    h.run();
+    h.get_by(filter).type_text("pupus");
+    h.run_steps(2);
+    let local = h.state().library.local.clone();
+    let shown = library_view::as_shown(&h.ctx, &local, "Local music");
+    assert_eq!(
+        shown.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+        ["Pupus"]
+    );
+}
+
+#[test]
+fn a_playlist_filter_with_no_match_leaves_nothing_to_play() {
+    use egui_kittest::kittest::{NodeT as _, Queryable};
+    fn filter(n: &egui_kittest::kittest::AccessKitNode<'_>) -> bool {
+        n.placeholder() == Some("Filter by title, artist or album")
+    }
+    let mut app = app();
+    app.library.playlists = vec![store::Playlist {
+        id: "p".into(),
+        name: "Mix".into(),
+        tracks: (0..3).map(track).collect(),
+    }];
+    app.page = Page::Playlist(0);
+    let mut h = harness(app, 1440.0, 900.0);
+    assert!(!h.get_by_label("Play").accesskit_node().is_disabled());
+    h.get_by(filter).focus();
+    h.run();
+    h.get_by(filter).type_text("nothing like this");
+    h.run_steps(3);
+    assert!(h.get_by_label("Play").accesskit_node().is_disabled());
+}
+
+fn settings_show_the_data_folder() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    let folder = app.path.parent().unwrap().display().to_string();
+    app.page = Page::Settings;
+    app.settings_query = "data folder".into();
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Data folder");
+    h.get_by_label(&folder);
+    h.get_by_label("Open");
+}
+
+fn library_with_account_playlists(loading: bool) -> Harness<'static, YTDugem> {
+    let mut app = app();
+    app.account = Some(Account::default());
+    app.account_playlists = Some(vec![]);
+    app.account_playlists_loading = loading;
+    app.page = Page::Library;
+    harness(app, 1440.0, 900.0)
+}
+
+#[test]
+fn reloading_account_playlists_does_not_claim_there_are_none() {
+    use egui_kittest::kittest::Queryable;
+    let h = library_with_account_playlists(true);
+    assert!(h
+        .query_by_label("No playlists in your library yet")
+        .is_none());
+    let h = library_with_account_playlists(false);
+    h.get_by_label("No playlists in your library yet");
+}
+
+#[test]
+fn add_to_playlist_waits_for_a_reload_of_account_playlists() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.account = Some(Account::default());
+    app.account_playlists = Some(vec![]);
+    app.account_playlists_loading = true;
+    app.playlist_dialog = Some(PlaylistDialog::AddTo {
+        track: Track {
+            id: "a".into(),
+            source: "https://music.youtube.com/watch?v=a".into(),
+            ..Default::default()
+        },
+    });
+    let h = harness(app, 1440.0, 900.0);
+    assert!(h
+        .query_by_label("No playlists yet. Make one and this song goes straight into it.")
+        .is_none());
+}
+
+fn wheel(h: &mut Harness<'_, YTDugem>, notches: f32) {
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::Vec2::new(0.0, notches),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+}
+
+fn mouse_back(h: &mut Harness<'_, YTDugem>) {
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: egui::Pos2::new(700.0, 400.0),
+            button: egui::PointerButton::Extra1,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(2);
+}
+
+#[test]
+fn the_wheel_over_the_volume_button_changes_the_volume() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.library.volume = 40.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Volume 40").hover();
+    h.run();
+    wheel(&mut h, 2.0);
+    assert_eq!(h.state().library.volume, 50.0);
+    wheel(&mut h, -20.0);
+    assert_eq!(h.state().library.volume, 0.0, "stops at silence");
+}
+
+#[test]
+fn the_wheel_elsewhere_leaves_the_volume() {
+    let mut app = app();
+    app.library.volume = 40.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.hover_at(egui::Pos2::new(700.0, 400.0));
+    h.run();
+    wheel(&mut h, 2.0);
+    assert_eq!(h.state().library.volume, 40.0);
+}
+
+#[test]
+fn m_mutes_and_unmutes() {
+    let mut app = app();
+    app.library.volume = 70.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.key_press(egui::Key::M);
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 0.0);
+    h.key_press(egui::Key::M);
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 70.0);
+}
+
+#[test]
+fn the_volume_popup_has_a_mute_button() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.library.volume = 70.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Volume 70").click();
+    h.run_steps(2);
+    h.get_by_label("Mute (M)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 0.0);
+    h.get_by_label("Unmute (M)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 70.0);
+}
+
+#[test]
+fn mouse_back_returns_to_the_previous_page() {
+    let mut app = app();
+    let home = app.page.clone();
+    app.navigate(Page::Local);
+    let mut h = harness(app, 1440.0, 900.0);
+    mouse_back(&mut h);
+    assert_eq!(h.state().page, home);
+    assert!(h.state().nav.is_empty());
+}
+
+#[test]
+fn mouse_back_closes_the_player_sheet_before_leaving_the_page() {
+    let mut app = app();
+    app.navigate(Page::Local);
+    app.expanded = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.run_steps(30);
+    mouse_back(&mut h);
+    assert!(!h.state().expanded);
+    assert_eq!(h.state().page, Page::Local, "the page stays");
+}
+
+#[test]
+fn mouse_back_leaves_a_dialog_alone() {
+    let mut app = app();
+    app.navigate(Page::Local);
+    app.stats.confirm_clear = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    mouse_back(&mut h);
+    assert_eq!(h.state().page, Page::Local);
+}
+
+fn signed_in() -> Harness<'static, YTDugem> {
+    let mut app = app();
+    app.account = Some(Account {
+        name: "Sunny".into(),
+        ..Default::default()
+    });
+    // Already loaded, so drawing starts no network fetch.
+    app.account_playlists = Some(vec![]);
+    harness(app, 1440.0, 900.0)
+}
+
+#[test]
+fn sign_out_asks_first_and_cancel_keeps_the_account() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = signed_in();
+    h.state_mut().confirm_sign_out = true;
+    h.run_steps(2);
+    assert!(h.state().account.is_some(), "nothing is deleted yet");
+    h.get_by_label_contains("Sign out of Sunny?");
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+    assert!(!h.state().confirm_sign_out);
+    assert!(h.state().account.is_some());
+}
+
+#[test]
+fn escape_closes_the_sign_out_question() {
+    let mut h = signed_in();
+    h.state_mut().confirm_sign_out = true;
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().confirm_sign_out);
+    assert!(h.state().account.is_some());
+}
+
+fn lyrics_pane() -> Harness<'static, YTDugem> {
+    let mut app = app();
+    app.current = Some(track(0));
+    app.lyrics = (0..40)
+        .map(|i| LyricLine {
+            time: 5.0 * i as f64 + 1.0,
+            text: format!("Line {i}"),
+            words: vec![],
+            background: None,
+        })
+        .collect();
+    app.status.position = 100.0;
+    app.expanded = true;
+    app.tab = PlayerPane::Lyrics;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.run_steps(30);
+    h
+}
+
+#[test]
+fn scrolling_the_lyrics_pauses_following_the_song() {
+    let mut h = lyrics_pane();
+    assert!(h.state().lyrics_scrolled_at.is_none());
+    h.hover_at(egui::Pos2::new(1000.0, 400.0));
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::Vec2::new(0.0, -3.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+    assert!(h.state().lyrics_scrolled_at.is_some());
+    // Five seconds later the song is followed again, from the line being sung.
+    h.state_mut().lyrics_scrolled_at = Some(Instant::now() - Duration::from_secs(6));
+    h.hover_at(egui::Pos2::new(10.0, 10.0));
+    h.run_steps(2);
+    assert!(h.state().lyrics_scrolled_at.is_none());
+    assert!(h.state().active_lyric.is_some());
+}
+
+fn opening_song() -> Harness<'static, YTDugem> {
+    let mut app = app();
+    app.current = Some(track(0));
+    app.loading = true;
+    harness(app, 1440.0, 900.0)
+}
+
+#[test]
+fn space_while_a_song_opens_chooses_to_start_paused() {
+    let mut h = opening_song();
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert!(h.state().pause_when_ready);
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert!(!h.state().pause_when_ready);
+}
+
+#[test]
+fn the_spinner_is_a_play_pause_button_while_a_song_opens() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = opening_song();
+    h.get_by_label("Opening · Space to start paused").click();
+    h.run_steps(2);
+    assert!(h.state().pause_when_ready);
+    h.get_by_label("Starts paused · Space to play").click();
+    h.run_steps(2);
+    assert!(!h.state().pause_when_ready);
+}
