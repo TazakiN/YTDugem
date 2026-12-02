@@ -50,9 +50,10 @@ if ($Test) {
     $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir", "/LOG=$log" -Wait -PassThru
     if ($p.ExitCode) { throw "Setup exited with $($p.ExitCode); see $log" }
     try {
-        foreach ($file in 'YTDugem.exe', 'tools\mpv.exe', 'tools\yt-dlp.exe', 'tools\ffmpeg.exe', 'tools\deno.exe', 'unins000.exe') {
+        foreach ($file in 'YTDugem.exe', 'unins000.exe') {
             if (-not (Test-Path (Join-Path $dir $file))) { throw "Installed copy is missing $file" }
         }
+        if (Test-Path (Join-Path $dir 'tools')) { throw 'The installer carries a tools folder' }
         $env:BITCHORD_DATA_DIR = $data
         $env:BITCHORD_AUDIO_OUTPUT = 'null'
         $env:YTDUGEM_NO_UPDATE_CHECK = '1'
@@ -67,7 +68,10 @@ if ($Test) {
         if ($check.ExitCode -or -not (Test-Path $report) -or -not (Get-Content $report -Raw | ConvertFrom-Json).ok) {
             throw "Installed playback check failed with $($check.ExitCode): $(Get-Content $stderr -Raw)"
         }
-        Write-Host 'Installed copy plays audio (null output).'
+        foreach ($file in 'tools\mpv.exe', 'tools\yt-dlp.exe', 'tools\ffmpeg.exe', 'tools\deno.exe', 'runtime-sources.json') {
+            if (-not (Test-Path (Join-Path $dir $file))) { throw "The tools download left out $file" }
+        }
+        Write-Host 'Installed copy downloads its tools and plays audio (null output).'
         if (-not $NoGui) {
             $app = Start-Process (Join-Path $dir 'YTDugem.exe') -PassThru
             Start-Sleep -Seconds 5
@@ -83,7 +87,9 @@ if ($Test) {
         Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
     }
     if (Test-Path (Join-Path $dir 'YTDugem.exe')) { throw "Uninstall left files in $dir" }
-    if (Test-Path (Join-Path $dir 'tools')) { throw "Uninstall left $dir\tools" }
+    foreach ($item in 'tools', 'runtime-sources.json') {
+        if (Test-Path (Join-Path $dir $item)) { throw "Uninstall left $dir\$item" }
+    }
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
     Write-Host 'Install, start and uninstall passed.'
 }

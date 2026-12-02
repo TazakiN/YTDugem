@@ -42,17 +42,16 @@ long-lived `stable` or `nightly` branches:
    - **verify** checks that the tag is `v` + the `Cargo.toml` version and that it points at a
      commit on `main`;
    - **build** runs `.github/workflows/build.yml`, the same build CI uses: fmt, clippy, tests,
-     the release build, the packaging checks, the packager, the offline playback smoke test, and
-     the installer test (install, start, uninstall). It has a read-only token;
+     the release build, the packaging checks, the packager, the playback smoke test (which
+     downloads the tools as a first start does), and the installer test (install, start,
+     uninstall). It has a read-only token;
    - **publish** is the only job that can write to the repository. It takes the build's files,
      writes the checksums and publishes a GitHub release with generated notes and these files:
    - `YTDugem-windows-x86_64-setup.exe`: the installer
-   - `YTDugem-windows-x86_64.zip`: the portable package
+   - `YTDugem-windows-x86_64.zip`: the portable package, the app alone (about 14 MB)
    - a `.sha256` for each (`<hash>  <file>`, as `sha256sum` prints it)
-   - `YTDugem-windows-x86_64-part-<name>.zip`: the portable package split into parts, one for
-     the app and one per bundled tool (`mpv`, `ffmpeg`, `yt-dlp`, `deno`)
-   - `YTDugem-windows-x86_64-update.json`: the list of those parts, with each part's SHA-256 and
-     size and the SHA-256 of every file in it
+   - `YTDugem-windows-x86_64-update.json`: the parts list the updater of 0.4.8 and earlier
+     reads (see below)
 5. Edit the release notes on GitHub if you want. The update dialog shows them.
 
 If the workflow fails, fix the problem on `main`, delete the tag (`git push origin :v0.2.0`,
@@ -60,18 +59,23 @@ If the workflow fails, fix the problem on `main`, delete the tag (`git push orig
 
 ## Runtime tool updates
 
-The bundled mpv, FFmpeg, yt-dlp and Deno builds are pinned in `scripts/runtime-tools.json`.
+Releases do not carry mpv, FFmpeg, yt-dlp or Deno. On Windows the app downloads them on first
+start, from each project's own GitHub release, at the versions pinned in
+`scripts/runtime-tools.json` (built into the app) and checked against their SHA-256
+(`src/tools.rs`). It records the archive each came from in `runtime-sources.json` beside the
+`tools` folder, and downloads a tool again when a release pins another version.
 The **Runtime tools** workflow checks their latest upstream releases daily. When one is newer, it
 rewrites the pin with the SHA-256 of the downloaded file and opens or updates a single
 `runtime-tools/update` pull request, then runs the **Rust desktop** checks on it. If a scheduled run fails, it opens (or comments on) an issue titled "Runtime tools update is failing". The PR step needs the repository setting "Allow GitHub Actions to create and approve pull requests" (Settings → Actions → General). Merging that PR
-ships nothing by itself: users get the new tools with the next release. To bump by hand, run
+ships nothing by itself: users get the new tools when they update to the next release. To bump by hand, run
 `python scripts/update-runtime.py`.
 
 ## The installer
 
 `packaging/windows/ytdugem.iss` (Inno Setup 6 or later) is built by
 `scripts/build-installer.ps1`. That script extracts the portable ZIP and packages exactly those files,
-so build the ZIP first. Locally:
+so build the ZIP first. Like the ZIP, it holds no tools; the app downloads them on first start, and
+the uninstaller removes them. Locally:
 
 ```powershell
 cargo build --release --locked
@@ -95,15 +99,16 @@ powershell -NoProfile -File scripts/build-installer.ps1 -Test
   published as a normal release.
 - The asset names above are matched exactly. Renaming them in `release.yml` or
   `scripts/package-windows.py` makes the dialog fall back to the release page.
-- The ZIP must keep its single top folder `YTDugem/` with `YTDugem.exe`, `tools/mpv.exe` and
-  `tools/yt-dlp.exe` inside. The updater refuses a package without them.
-- The updater downloads only the parts whose files differ from the installed copy, and takes
-  the rest from it, so a release that leaves the tools alone costs about 13 MB instead of the
-  full 210 MB. A release without the parts list falls back to the full ZIP, and the full ZIP
-  stays on every release for manual downloads, the installer and the updaters of earlier releases.
-- The parts must together hold exactly the files of the full ZIP, under the same `YTDugem/`
-  top folder. `scripts/package-windows.py` writes both from one file list, and the publish job
-  checks each part's SHA-256 and size against the list.
+- The ZIP must keep its single top folder `YTDugem/` with `YTDugem.exe` inside, and no `tools`
+  folder. The updater refuses any other package, and leaves the installed `tools` folder alone.
+- The updater of 0.4.8 and earlier refuses a package without `tools/mpv.exe` and
+  `tools/yt-dlp.exe`, but reads `YTDugem-windows-x86_64-update.json` first. That list
+  (`scripts/package-windows.py` `write_bridge`) names the portable ZIP as the app part and each
+  tool as a part with the SHA-256 of its files. An install whose tools match takes them from its
+  own folder, so it updates with the ZIP alone. The tool parts are never published: an install
+  whose tools differ (an older pin) gets an error and updates from the release page instead. Keep
+  publishing the list while such installs may remain; the publish job checks its app part
+  against the ZIP.
 - The `.sha256` is uploaded to the same release, so it guards against a damaged or truncated
   download, not against a compromised GitHub account. Signing releases (Authenticode or minisign)
   would be the next step if that matters.

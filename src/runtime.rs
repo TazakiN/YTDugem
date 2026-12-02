@@ -9,7 +9,9 @@ const MPV: &str = if cfg!(windows) { "mpv.exe" } else { "mpv" };
 pub fn configure() -> Result<()> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().context("Cannot find the application folder")?;
-    if let Some(tools) = find_tools(dir) {
+    if let Some(tools) = tools_dir_in(dir) {
+        // Even before the tools are downloaded into it (`crate::tools`): a child process is
+        // looked up on `PATH` when it starts, so they are found once they are there.
         let path = prepend_tools(&tools, std::env::var_os("PATH").as_deref())?;
         // Set before creating any worker threads; only this app and its children inherit it.
         std::env::set_var("PATH", path);
@@ -17,9 +19,20 @@ pub fn configure() -> Result<()> {
     Ok(())
 }
 
-/// The portable ZIP keeps `tools` beside the executable; that always wins. A build run straight
-/// from `target/<profile>/` has no `tools` folder, so fall back to the project's bundled
-/// `dist/tools` (the same SHA-256-verified runtime the packager ships), at most three folders up.
+/// Where the app's tools are, or go once downloaded. Elsewhere than Windows, only a folder
+/// that is already there: the system's own tools serve otherwise.
+pub fn tools_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    tools_dir_in(exe.parent()?)
+}
+
+fn tools_dir_in(exe_dir: &Path) -> Option<PathBuf> {
+    find_tools(exe_dir).or_else(|| cfg!(windows).then(|| exe_dir.join("tools")))
+}
+
+/// The app keeps `tools` beside the executable; that always wins. A build run straight
+/// from `target/<profile>/` has no `tools` folder, so fall back to the project's
+/// `dist/tools` (the same SHA-256-verified tools the packager fetches), at most three folders up.
 fn find_tools(exe_dir: &Path) -> Option<PathBuf> {
     let beside = exe_dir.join("tools");
     if beside.is_dir() {
@@ -55,7 +68,7 @@ pub fn missing_tool_message(tool: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "Starting {tool}: {tool} was not found in {searched}. Extract the COMPLETE YTDugem ZIP, keeping the tools folder beside YTDugem.exe, or set BITCHORD_MPV"
+        "Starting {tool}: {tool} was not found in {searched}. Restart YTDugem to download it again, or set BITCHORD_MPV"
     )
 }
 

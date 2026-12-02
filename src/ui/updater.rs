@@ -121,7 +121,7 @@ impl YTDugem {
         });
     }
 
-    /// Stops playback (mpv runs from `tools`, which is replaced), swaps the files, restarts.
+    /// Stops playback (mpv holds files open in the app folder), swaps the files, restarts.
     fn apply_update(&mut self) {
         let (Some(dir), Some(staged)) = (update::portable_dir(), self.updates.staged.clone())
         else {

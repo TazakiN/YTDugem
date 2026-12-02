@@ -118,12 +118,12 @@ The [user guide](docs/USAGE.md#features) describes each feature in detail, inclu
 | Package | Best for |
 |---|---|
 | [**`YTDugem-windows-x86_64-setup.exe`**](https://github.com/TazakiN/YTDugem/releases/latest) | Most people. Installs for your user without admin rights and adds a Start menu entry. |
-| [`YTDugem-windows-x86_64.zip`](https://github.com/TazakiN/YTDugem/releases/latest) | Portable use. Extract the **whole** archive and run `YTDugem/YTDugem.exe`. |
+| [`YTDugem-windows-x86_64.zip`](https://github.com/TazakiN/YTDugem/releases/latest) | Portable use. Extract the archive and run `YTDugem/YTDugem.exe`. |
 
-Both packages bundle everything YTDugem needs: **mpv, yt-dlp, FFmpeg/ffprobe and Deno** live in the `tools` folder beside the executable. You don't have to install anything or change `PATH`. Each release also has a `.sha256` file for checking the download, and the app offers new stable releases itself.
+Both packages hold only the app. On first start it downloads what it needs, **mpv, yt-dlp, FFmpeg/ffprobe and Deno** (about 200 MB), straight from each project's GitHub release into the `tools` folder beside the executable, at pinned versions checked by SHA-256. You don't have to install anything or change `PATH`. Each release also has a `.sha256` file for checking the download, and the app offers new stable releases itself.
 
 > [!IMPORTANT]
-> The `.exe` on its own is not a portable app. Keep the `tools` folder beside `YTDugem.exe`.
+> The first start needs internet access to download the tools. Keep the `tools` folder beside `YTDugem.exe`, or they are downloaded again.
 
 Untested builds of every `main` commit are attached to the [CI runs](https://github.com/TazakiN/YTDugem/actions). For Linux and WSL, see the [user guide](docs/USAGE.md#linux).
 
@@ -149,11 +149,11 @@ cd YTDugem
 cargo run --release --locked
 ```
 
-To build the same portable ZIP that releases ship (version-pinned, SHA-256-checked runtime downloads), run:
+To build the same portable ZIP that releases ship, and fetch the pinned, SHA-256-checked tools into `dist/tools`, run:
 
 ```sh
 cargo xtask package   # build and package dist/YTDugem-windows-x86_64.zip
-cargo xtask smoke     # test the extracted ZIP in a clean folder
+cargo xtask smoke     # test the extracted ZIP in a clean folder (it downloads its tools)
 ```
 
 <details>
@@ -167,7 +167,8 @@ cargo xtask smoke     # test the extracted ZIP in a clean folder
 | `src/auth.rs` | Browser sign-in and encrypted session storage |
 | `src/store.rs`, `src/stats.rs` | Library persistence, backups and locking; listening stats |
 | `src/integrations.rs`, `src/discord.rs`, `src/tray.rs` | Media controls, Discord Rich Presence, tray icon |
-| `src/runtime.rs` | Finding the bundled `tools` folder |
+| `src/runtime.rs` | Finding the `tools` folder |
+| `src/tools.rs` | Downloading the pinned tools from their own releases |
 | `xtask/` | `cargo xtask ci`, `package` and `smoke` |
 | `scripts/` | Packaging, installer and Windows smoke tests |
 
