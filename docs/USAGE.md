@@ -127,7 +127,7 @@ HTTP errors, geoblocks and rate limits can stop any individual source from worki
 | Enter | Submit |
 | Up / Down, Enter, Esc | In the search box: choose a recent search or suggestion, search for it, close the list |
 | Ctrl+Enter | Play the first local, search or collection result |
-| Space | Play/pause (not while typing or in a dialog) |
+| Space | Play/pause (not while typing or in a dialog); while a song is still opening, it starts paused |
 | Alt+Left / Alt+Right | Previous / next |
 | F11 | Open or close the expanded player |
 | L / Q | Lyrics / queue in expanded mode |

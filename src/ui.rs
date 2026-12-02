@@ -354,6 +354,8 @@ pub struct YTDugem {
     tray: Option<crate::tray::Tray>,
     #[cfg(windows)]
     hwnd: Option<isize>,
+    /// Play / pause pressed while the song was still opening: it starts paused.
+    pause_when_ready: bool,
     /// Set by Quit (Ctrl+Q, the tray): a close that must not be turned into hide-to-tray.
     quitting: bool,
     /// `--screenshot FILE`: save the window after `SCREENSHOT_FRAMES` frames, then exit.
@@ -698,6 +700,7 @@ impl YTDugem {
             tray: None,
             #[cfg(windows)]
             hwnd: None,
+            pause_when_ready: false,
             quitting: false,
             screenshot: None,
             screenshot_requested: false,
@@ -1019,6 +1022,7 @@ impl YTDugem {
         self.play_request += 1;
         let id = self.play_request;
         self.loading = true;
+        self.pause_when_ready = false;
         self.player.stop();
         if !self.crossfading {
             // A track chosen by hand cuts any blend short.
@@ -1283,6 +1287,11 @@ impl YTDugem {
                 self.player = p;
                 self.library.remember(&t);
                 self.status = PlayerStatus::default();
+                if std::mem::take(&mut self.pause_when_ready) {
+                    let r = self.player.toggle();
+                    self.report(r);
+                    self.status.paused = true;
+                }
                 if let Some(fade) = &mut self.fade {
                     fade.started = Some(Instant::now());
                 } else if self.player.volume(self.library.volume).is_err() {
@@ -1585,6 +1594,8 @@ impl YTDugem {
     }
     fn toggle(&mut self) {
         if self.loading {
+            // Not playing yet: remember the choice for when it starts.
+            self.pause_when_ready = !self.pause_when_ready;
             return;
         }
         self.finish_fade();
@@ -4766,6 +4777,9 @@ impl YTDugem {
         for event in self.integrations.poll() {
             match event {
                 MediaEvent::Toggle => self.toggle(),
+                // While a song opens, Play and Pause say how it starts.
+                MediaEvent::Play if self.loading => self.pause_when_ready = false,
+                MediaEvent::Pause if self.loading => self.pause_when_ready = true,
                 MediaEvent::Play if self.status.paused => self.toggle(),
                 MediaEvent::Pause if !self.status.paused => self.toggle(),
                 MediaEvent::Next => self.skip_next(),
@@ -4848,12 +4862,27 @@ impl YTDugem {
             self.previous();
         }
         if self.loading {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(t.play), egui::Sense::hover());
+            // Still opening: Play / pause chooses how it starts, shown by a play sign inside.
+            let (r, response) = ui.allocate_exact_size(Vec2::splat(t.play), egui::Sense::click());
             let spinner = t.play - 14.0;
             egui::Spinner::new()
                 .size(spinner)
                 .color(WHITE)
                 .paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(spinner)));
+            if self.pause_when_ready {
+                let sign = Rect::from_center_size(r.center(), Vec2::splat(spinner * 0.45));
+                widgets::paint(ui.painter(), Icon::Play, sign, WHITE);
+            }
+            let label = if self.pause_when_ready {
+                "Starts paused · Space to play"
+            } else {
+                "Opening · Space to start paused"
+            };
+            let response = response.on_hover_text(label);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            if response.clicked() {
+                self.toggle();
+            }
         } else if widgets::button(
             ui,
             if self.status.paused || self.current.is_none() {
