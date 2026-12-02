@@ -389,17 +389,25 @@ impl YTDugem {
             self.expanded = true;
             self.tab = PlayerPane::Queue;
         }
-        let icon = if self.library.volume < 50.0 {
-            Icon::VolumeLow
-        } else {
-            Icon::Volume
-        };
-        let response = widgets::button(ui, icon, BUTTON, false, "Volume");
+        let response = widgets::button(
+            ui,
+            volume_icon(self.library.volume),
+            BUTTON,
+            false,
+            &format!("Volume {:.0}", self.library.volume),
+        );
+        self.volume_wheel_rect = Some(response.rect);
         egui::Popup::from_toggle_button_response(&response)
             .align(egui::RectAlign::TOP)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.horizontal(|ui| {
+                    let muted = self.library.volume <= 0.0;
+                    let label = if muted { "Unmute (M)" } else { "Mute (M)" };
+                    let icon = volume_icon(self.library.volume);
+                    if widgets::button(ui, icon, 28.0, false, label).clicked() {
+                        self.toggle_mute();
+                    }
                     self.volume_slider(ui, 140.0, "floating-volume");
                     ui.label(
                         RichText::new(format!("{:.0}", self.library.volume))
@@ -408,6 +416,17 @@ impl YTDugem {
                     );
                 });
             });
+    }
+}
+
+/// Speaker with a slash when muted, low under half volume, else high.
+fn volume_icon(volume: f64) -> Icon {
+    if volume <= 0.0 {
+        Icon::VolumeMute
+    } else if volume < 50.0 {
+        Icon::VolumeLow
+    } else {
+        Icon::Volume
     }
 }
 
