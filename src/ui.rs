@@ -354,6 +354,8 @@ pub struct YTDugem {
     tray: Option<crate::tray::Tray>,
     #[cfg(windows)]
     hwnd: Option<isize>,
+    /// The songs the queue's Clear removed, until Undo puts them back or something is queued.
+    cleared_queue: Vec<Track>,
     /// Where the floating bar's volume button was last drawn: the mouse wheel over it changes
     /// the volume. Taken before the page is drawn, so the page under the bar does not scroll.
     volume_wheel_rect: Option<Rect>,
@@ -703,6 +705,7 @@ impl YTDugem {
             tray: None,
             #[cfg(windows)]
             hwnd: None,
+            cleared_queue: Vec::new(),
             volume_wheel_rect: None,
             unmuted_volume: None,
             quitting: false,

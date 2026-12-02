@@ -591,6 +591,43 @@ fn a_long_error_toast_closes_from_its_cross() {
     assert!(h.state().toasts.is_empty());
 }
 
+fn queue_pane(queue: Vec<Track>) -> Harness<'static, YTDugem> {
+    let mut app = app();
+    app.library.queue = queue;
+    app.expanded = true;
+    app.tab = PlayerPane::Queue;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.run_steps(30);
+    h
+}
+
+#[test]
+fn a_cleared_queue_comes_back_with_undo() {
+    use egui_kittest::kittest::Queryable;
+    let queue: Vec<Track> = (0..3).map(track).collect();
+    let mut h = queue_pane(queue.clone());
+    h.get_by_label("Clear queue").click();
+    h.run_steps(2);
+    assert!(h.state().library.queue.is_empty());
+    h.get_by_label("Put back the 3 cleared songs").click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.queue, queue);
+    assert!(h.query_by_label("Put back the 3 cleared songs").is_none());
+}
+
+#[test]
+fn queueing_a_song_forgets_the_cleared_queue() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = queue_pane((0..3).map(track).collect());
+    h.get_by_label("Clear queue").click();
+    h.run_steps(2);
+    h.state_mut().library.queue.push(track(4));
+    h.run_steps(2);
+    h.state_mut().library.queue.clear();
+    h.run_steps(2);
+    assert!(h.query_by_label("Put back the 3 cleared songs").is_none());
+}
+
 #[test]
 fn play_and_ctrl_enter_see_the_list_as_filtered() {
     use egui_kittest::kittest::Queryable;

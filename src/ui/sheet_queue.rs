@@ -62,7 +62,7 @@ impl YTDugem {
         let width = u.available_width();
         u.spacing_mut().item_spacing.y = 0.0;
         if let Some(t) = self.current.clone() {
-            section_label(u, "Now playing");
+            section_label(u, "Now playing", None);
             let events = self.queue_row(u, &t, None, width);
             if events.clicked {
                 self.toggle();
@@ -100,10 +100,18 @@ impl YTDugem {
             );
         }
         if !self.library.queue.is_empty() {
+            // Something new was queued, so the cleared songs are no longer the queue to restore.
+            self.cleared_queue.clear();
             u.add_space(10.0);
-            let clear = section_label(u, "Next in queue");
-            if clear {
-                self.library.queue.clear();
+            if section_label(u, "Next in queue", Some(("Clear", "Clear queue"))) {
+                self.cleared_queue = std::mem::take(&mut self.library.queue);
+                self.save();
+            }
+        } else if !self.cleared_queue.is_empty() {
+            u.add_space(10.0);
+            let undo = format!("Put back the {} cleared songs", self.cleared_queue.len());
+            if section_label(u, "Queue cleared", Some(("Undo", &undo))) {
+                self.library.queue = std::mem::take(&mut self.cleared_queue);
                 self.save();
             }
         }
@@ -300,9 +308,9 @@ impl YTDugem {
     }
 }
 
-/// A small muted heading; the result is whether a trailing "Clear" was clicked (only drawn
-/// for "Next in queue", as upstream).
-fn section_label(ui: &mut egui::Ui, text: &str) -> bool {
+/// A small muted heading, with an optional trailing action (its text and what it does, as
+/// upstream's "Clear" after "Next in queue"); the result is whether the action was clicked.
+fn section_label(ui: &mut egui::Ui, text: &str, action: Option<(&str, &str)>) -> bool {
     let (r, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), egui::Sense::hover());
     fit_text(
@@ -314,9 +322,9 @@ fn section_label(ui: &mut egui::Ui, text: &str) -> bool {
         widgets::white_alpha(190),
         r.width() - 70.0,
     );
-    if text != "Next in queue" {
+    let Some((action, hint)) = action else {
         return false;
-    }
+    };
     let clear = Rect::from_center_size(
         Pos2::new(r.right() - 28.0, r.center().y),
         Vec2::new(56.0, 26.0),
@@ -327,11 +335,12 @@ fn section_label(ui: &mut egui::Ui, text: &str) -> bool {
             ui.scope_id().with("queue-clear"),
             egui::Sense::click(),
         )
-        .on_hover_text("Clear queue");
+        .on_hover_text(hint);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
     ui.painter().text(
         clear.right_center(),
         egui::Align2::RIGHT_CENTER,
-        "Clear",
+        action,
         bold(14.0),
         widgets::white_alpha(if response.hovered() { 255 } else { 190 }),
     );
