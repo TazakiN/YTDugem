@@ -13,7 +13,7 @@ use eframe::egui::{self, Align, Color32, FontId, Pos2, Rect, RichText, Stroke, V
 use egui_notify::ToastLevel;
 use rand::seq::SliceRandom;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -369,8 +369,8 @@ pub struct YTDugem {
     reopened: Option<(String, Instant)>,
     /// Key of the track being prepared now, so one resolution runs at a time.
     preparing: Option<String>,
-    /// With shuffle on, the queue entry Next will take, chosen early so it can be prepared.
-    next_pick: Option<String>,
+    /// The queue's keys before Shuffle reordered it, for turning Shuffle off.
+    pre_shuffle: Vec<String>,
     /// The outgoing track during a crossfade.
     fade: Option<Fade>,
     /// Set while `play` runs for a crossfade: start silent and keep the outgoing player.
@@ -706,7 +706,7 @@ impl YTDugem {
             prepared: None,
             reopened: None,
             preparing: None,
-            next_pick: None,
+            pre_shuffle: vec![],
             fade: None,
             crossfading: false,
             account_playlists: None,
@@ -1010,6 +1010,9 @@ impl YTDugem {
     fn start_tracks(&mut self, tracks: Vec<Track>, index: usize, origin: &str) {
         if let Some(track) = tracks.get(index).cloned() {
             self.library.queue = tracks.into_iter().skip(index + 1).collect();
+            if self.shuffle {
+                self.shuffle_queue();
+            }
             self.previous.clear();
             self.now_origin = origin.into();
             self.play(track);
@@ -1330,15 +1333,7 @@ impl YTDugem {
             self.stop();
             return;
         }
-        let pick = self.next_pick.take();
-        let i = if self.shuffle {
-            // The entry chosen (and prepared) ahead of time, if it is still queued.
-            pick.and_then(|key| self.library.queue.iter().position(|t| t.key() == key))
-                .unwrap_or_else(|| rand::random_range(0..self.library.queue.len()))
-        } else {
-            0
-        };
-        let t = self.library.queue.remove(i);
+        let t = self.library.queue.remove(0);
         if let Some(old) = self.current.clone() {
             self.previous.push(old.clone());
             if self.repeat == 1 {
@@ -1480,24 +1475,39 @@ impl YTDugem {
         }
     }
     /// What Next would play, exactly (upstream `prepareNext`): nothing under repeat-one or when
-    /// the queue is empty (AutoPlay's radio arrives later), the early pick under shuffle.
-    fn upcoming(&mut self) -> Option<Track> {
-        if self.repeat == 2 || self.library.queue.is_empty() {
+    /// the queue is empty (AutoPlay's radio arrives later).
+    fn upcoming(&self) -> Option<Track> {
+        if self.repeat == 2 {
             return None;
         }
-        if !self.shuffle {
-            return self.library.queue.first().cloned();
+        self.library.queue.first().cloned()
+    }
+    /// Shuffle reorders the queue itself (upstream `setShuffle`), so the queue shown is the order
+    /// that plays and Play next stays next. Turning it off puts back the order it had.
+    fn set_shuffle(&mut self, on: bool) {
+        self.shuffle = on;
+        if on {
+            self.shuffle_queue();
+        } else {
+            let original = std::mem::take(&mut self.pre_shuffle);
+            restore_order(&mut self.library.queue, &original);
         }
-        let queue = &self.library.queue;
-        let picked = self
-            .next_pick
-            .as_deref()
-            .and_then(|key| queue.iter().find(|t| t.key() == key));
-        let t = picked
-            .unwrap_or_else(|| &queue[rand::random_range(0..queue.len())])
-            .clone();
-        self.next_pick = Some(t.key().to_owned());
-        Some(t)
+        self.save();
+    }
+    /// Shuffles what is queued, remembering the order it had. Two or more tracks never come out
+    /// in the same order, which would read as the button doing nothing (upstream
+    /// `avoidIdentityShuffle`).
+    fn shuffle_queue(&mut self) {
+        let queue = &mut self.library.queue;
+        self.pre_shuffle = queue.iter().map(|t| t.key().to_owned()).collect();
+        queue.shuffle(&mut rand::rng());
+        if queue
+            .iter()
+            .map(Track::key)
+            .eq(self.pre_shuffle.iter().map(String::as_str))
+        {
+            queue.rotate_left(1);
+        }
     }
     /// Resolve the upcoming YouTube track's stream in the background while this one plays, so
     /// Next and crossfades start without the ~3 s extraction.
@@ -4847,7 +4857,7 @@ impl YTDugem {
     fn transport_buttons(&mut self, ui: &mut egui::Ui, t: Transport) {
         if t.extras && widgets::button(ui, Icon::Shuffle, t.side, self.shuffle, "Shuffle").clicked()
         {
-            self.shuffle = !self.shuffle;
+            self.set_shuffle(!self.shuffle);
         }
         if widgets::button(ui, t.previous, t.skip, false, "Previous · Alt+Left").clicked() {
             self.previous();
@@ -5981,6 +5991,23 @@ fn moved<T: Clone>(items: &[T], from: usize, to: usize) -> Vec<T> {
         out.insert(to, item);
     }
     out
+}
+
+/// Puts `queue` back in the `original` order of keys (upstream `restoreOrder`). A track queued
+/// since has no place in it and goes after the rest, in the order it stands in. Copies of one
+/// track fill that track's places in the order they stand in.
+fn restore_order(queue: &mut Vec<Track>, original: &[String]) {
+    let mut places: HashMap<String, VecDeque<usize>> = HashMap::new();
+    for (i, t) in queue.iter().enumerate() {
+        places.entry(t.key().to_owned()).or_default().push_back(i);
+    }
+    let mut slots: Vec<Option<Track>> = std::mem::take(queue).into_iter().map(Some).collect();
+    for key in original {
+        if let Some(i) = places.get_mut(key).and_then(VecDeque::pop_front) {
+            queue.extend(slots[i].take());
+        }
+    }
+    queue.extend(slots.into_iter().flatten());
 }
 
 /// Repeat-all queues each finished track again at the end (`next`). Going back to that track
@@ -8083,6 +8110,113 @@ mod stale_result_tests {
             source: "https://music.youtube.com/watch?v=a".into(),
             ..Default::default()
         }
+    }
+
+    /// Local tracks keyed by id, so `play` never reaches the network.
+    fn local_tracks(ids: &[&str]) -> Vec<Track> {
+        ids.iter()
+            .map(|id| Track {
+                id: (*id).into(),
+                source: format!("/nonexistent/{id}.flac"),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn queue_ids(app: &YTDugem) -> Vec<String> {
+        app.library.queue.iter().map(|t| t.id.clone()).collect()
+    }
+
+    fn current_id(app: &YTDugem) -> String {
+        app.current
+            .as_ref()
+            .map(|t| t.id.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn shuffle_plays_the_queue_in_the_order_shown() {
+        let mut app = app();
+        app.library.lyrics_enabled = false;
+        app.start_tracks(
+            local_tracks(&["a", "b", "c", "d", "e", "f", "g", "h"]),
+            0,
+            "x",
+        );
+        app.set_shuffle(true);
+        let shown = queue_ids(&app);
+        let mut sorted = shown.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["b", "c", "d", "e", "f", "g", "h"]);
+        assert_eq!(app.upcoming().map(|t| t.id), Some(shown[0].clone()));
+        for id in &shown {
+            app.next(false);
+            assert_eq!(&current_id(&app), id);
+        }
+    }
+
+    #[test]
+    fn play_next_under_shuffle_plays_next() {
+        let mut app = app();
+        app.library.lyrics_enabled = false;
+        app.start_tracks(
+            local_tracks(&["a", "b", "c", "d", "e", "f", "g", "h"]),
+            0,
+            "x",
+        );
+        app.set_shuffle(true);
+        // What the row menu's Play next does.
+        app.library.queue.insert(0, local_tracks(&["z"]).remove(0));
+        app.next(false);
+        assert_eq!(current_id(&app), "z");
+    }
+
+    #[test]
+    fn shuffle_always_moves_two_or_more_tracks() {
+        let mut app = app();
+        for _ in 0..20 {
+            app.library.queue = local_tracks(&["a", "b"]);
+            app.set_shuffle(true);
+            assert_eq!(queue_ids(&app), ["b", "a"]);
+            app.set_shuffle(false);
+        }
+    }
+
+    #[test]
+    fn shuffle_off_puts_the_order_back() {
+        let mut app = app();
+        app.library.lyrics_enabled = false;
+        app.start_tracks(local_tracks(&["a", "b", "c", "d", "e", "f"]), 0, "x");
+        app.set_shuffle(true);
+        let played = queue_ids(&app)[0].clone();
+        app.next(false);
+        app.library.queue.push(local_tracks(&["z"]).remove(0));
+        app.set_shuffle(false);
+        let mut expected: Vec<&str> = vec!["b", "c", "d", "e", "f"];
+        expected.retain(|id| *id != played);
+        expected.push("z");
+        assert_eq!(queue_ids(&app), expected);
+    }
+
+    #[test]
+    fn starting_a_list_under_shuffle_shuffles_the_rest() {
+        let mut app = app();
+        app.library.lyrics_enabled = false;
+        app.shuffle = true;
+        app.start_tracks(local_tracks(&["a", "b", "c", "d", "e", "f"]), 2, "x");
+        assert_eq!(current_id(&app), "c");
+        assert_ne!(queue_ids(&app), ["d", "e", "f"]);
+        app.set_shuffle(false);
+        assert_eq!(queue_ids(&app), ["d", "e", "f"]);
+    }
+
+    #[test]
+    fn restore_order_keeps_both_copies_of_a_track() {
+        let mut queue = local_tracks(&["b", "a", "c", "a"]);
+        let original = ["a", "b", "a", "c"].map(String::from);
+        restore_order(&mut queue, &original);
+        let ids: Vec<&str> = queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "a", "c"]);
     }
 
     #[test]

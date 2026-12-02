@@ -530,7 +530,7 @@ impl YTDugem {
                     .clicked()
                 {
                     match i {
-                        0 => self.shuffle = !self.shuffle,
+                        0 => self.set_shuffle(!self.shuffle),
                         1 => self.repeat = (self.repeat + 1) % 3,
                         _ => {
                             self.library.autoplay = !self.library.autoplay;
