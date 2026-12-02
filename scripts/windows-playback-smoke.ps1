@@ -15,8 +15,8 @@ try {
     $Reports = (Resolve-Path $Reports).ProviderPath
     Expand-Archive -LiteralPath (Resolve-Path $Package).Path -DestinationPath $work
     $exe = Join-Path $work 'YTDugem\YTDugem.exe'
-    # The package carries no tools: the first check downloads them from their own releases.
-    if (Test-Path (Join-Path $work 'YTDugem\tools')) { throw 'The package carries a tools folder' }
+    # The full ZIP carries the tools; the app ZIP downloads them at the first check.
+    $bundled = Test-Path (Join-Path $work 'YTDugem\tools')
     # No externally installed audio tools, executable overrides, or helpful caller PATH.
     $env:PATH = Join-Path $env:SystemRoot 'System32'
     $env:BITCHORD_MPV = $null
@@ -57,6 +57,7 @@ try {
         $app.WaitForExit()
         [IO.File]::WriteAllText($stderr,$errors.GetAwaiter().GetResult())
         Copy-Item -LiteralPath $stderr -Destination (Join-Path $Reports ($name+'.stderr.log'))
+        if ($bundled -and (Get-Content -LiteralPath $stderr -Raw) -match 'Downloading') { throw 'The full package downloaded its tools again' }
         if (!(Test-Path $report)) { throw ('Playback test produced no report: '+$name+'; exit '+$app.ExitCode+'; '+(Get-Content -LiteralPath $stderr -Raw)) }
         Copy-Item -LiteralPath $report -Destination (Join-Path $Reports ($name+'.json'))
         $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
@@ -68,7 +69,8 @@ try {
     foreach ($tool in @('mpv','yt-dlp','ffmpeg','ffprobe','deno')) {
         if (!(Test-Path (Join-Path $work ('YTDugem\tools\'+$tool+'.exe')))) { throw ('The tools download left out '+$tool) }
     }
-    Write-Output ('PASS: extracted Windows package downloads its tools and plays audio with system-only PATH; reports: '+$Reports)
+    $how = if ($bundled) { 'with its bundled tools' } else { 'after downloading its tools' }
+    Write-Output ('PASS: extracted Windows package plays audio '+$how+' with system-only PATH; reports: '+$Reports)
 } finally {
     foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key,$saved[$key],'Process') }
     if (Test-Path $work) { Remove-Item -LiteralPath $work -Recurse -Force }

@@ -57,7 +57,7 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          for file in YTDugem-windows-x86_64.zip YTDugem-windows-x86_64-setup.exe; do
+          for file in YTDugem-windows-x86_64.zip YTDugem-windows-x86_64-full.zip YTDugem-windows-x86_64-setup.exe; do
             test -f "$file" || { echo "::error::Missing $file in the build artifact"; exit 1; }
             sha256sum "$file" > "$file.sha256"
           done
@@ -86,5 +86,6 @@ jobs:
           gh release create "$tag" \
             dist/YTDugem-windows-x86_64-setup.exe dist/YTDugem-windows-x86_64-setup.exe.sha256 \
             dist/YTDugem-windows-x86_64.zip dist/YTDugem-windows-x86_64.zip.sha256 \
+            dist/YTDugem-windows-x86_64-full.zip dist/YTDugem-windows-x86_64-full.zip.sha256 \
             dist/YTDugem-windows-x86_64-update.json \
             "${flags[@]}"

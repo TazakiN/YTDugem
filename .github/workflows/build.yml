@@ -43,6 +43,9 @@ jobs:
       - name: Test that the extracted package downloads its tools and plays
         if: runner.os == 'Windows'
         run: ./scripts/windows-playback-smoke.ps1
+      - name: Test that the extracted full package plays with its bundled tools
+        if: runner.os == 'Windows'
+        run: ./scripts/windows-playback-smoke.ps1 -Package dist/YTDugem-windows-x86_64-full.zip
       - name: Install Inno Setup
         if: runner.os == 'Windows'
         shell: pwsh
@@ -59,5 +62,6 @@ jobs:
           name: YTDugem-windows-x86_64
           path: |
             dist/YTDugem-windows-x86_64.zip
+            dist/YTDugem-windows-x86_64-full.zip
             dist/YTDugem-windows-x86_64-setup.exe
             dist/YTDugem-windows-x86_64-update.json

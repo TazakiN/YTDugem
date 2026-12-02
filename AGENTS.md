@@ -73,7 +73,7 @@ Linux GUI smoke test: `python3 scripts/gui-smoke.py`; requires Xvfb, xauth, xdot
 
 ## Windows and Distribution
 
-- Releases carry the app only. On first start the app downloads its runtime tools (mpv, yt-dlp, FFmpeg, ffprobe, and Deno) from each project's GitHub release into the `tools` folder beside `YTDugem.exe`, at the versions pinned in `scripts/runtime-tools.json`. Do not rely on tools installed on the developer's machine or its `PATH`.
+- Releases carry the app alone, plus a full ZIP (`YTDugem-windows-x86_64-full.zip`) with the tools for offline use. Without them, on first start the app downloads its runtime tools (mpv, yt-dlp, FFmpeg, ffprobe, and Deno) from each project's GitHub release into the `tools` folder beside `YTDugem.exe`, at the versions pinned in `scripts/runtime-tools.json`. Do not rely on tools installed on the developer's machine or its `PATH`.
 - Package with `python scripts/package-windows.py` after building for Windows; use 7zip or native Windows `tar` with 7z support. Preserve SHA-256 verification of runtime downloads.
 - After changing runtime discovery, IPC, playback, or packaging, test the actual ZIP that will be delivered to users (`cargo xtask package`, then `cargo xtask smoke`, then `cargo xtask smoke --playback --online --real-audio`), or run the scripts directly:
 

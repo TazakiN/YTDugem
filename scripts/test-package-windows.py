@@ -94,6 +94,19 @@ class PackageWindowsTests(unittest.TestCase):
             })
             self.assertFalse((out / "YTDugem-windows-x86_64-part-mpv.zip").exists())
 
+    def test_full_zip_adds_the_tools_their_record_and_licenses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            for name in ["runtime-sources.json", "tools/mpv.exe", "tools/d3dcompiler_43.dll", "third-party/mpv/LICENSE.txt"]:
+                (dist / name).parent.mkdir(parents=True, exist_ok=True)
+                (dist / name).write_text(name)
+            self.assertEqual(sorted(arcname for _, arcname in package.full_extras(dist)), [
+                "YTDugem/runtime-sources.json",
+                "YTDugem/third-party/mpv/LICENSE.txt",
+                "YTDugem/tools/d3dcompiler_43.dll",
+                "YTDugem/tools/mpv.exe",
+            ])
+
     def test_committed_table_is_valid(self):
         tools = package.load_tools()
         self.assertEqual(list(tools), ["mpv", "ffmpeg", "yt-dlp", "deno"])

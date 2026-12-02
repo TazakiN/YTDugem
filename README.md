@@ -119,8 +119,9 @@ The [user guide](docs/USAGE.md#features) describes each feature in detail, inclu
 |---|---|
 | [**`YTDugem-windows-x86_64-setup.exe`**](https://github.com/TazakiN/YTDugem/releases/latest) | Most people. Installs for your user without admin rights and adds a Start menu entry. |
 | [`YTDugem-windows-x86_64.zip`](https://github.com/TazakiN/YTDugem/releases/latest) | Portable use. Extract the archive and run `YTDugem/YTDugem.exe`. |
+| [`YTDugem-windows-x86_64-full.zip`](https://github.com/TazakiN/YTDugem/releases/latest) | Portable use offline. The same, with the tools already inside (about 210 MB). |
 
-Both packages hold only the app. On first start it downloads what it needs, **mpv, yt-dlp, FFmpeg/ffprobe and Deno** (about 200 MB), straight from each project's GitHub release into the `tools` folder beside the executable, at pinned versions checked by SHA-256. You don't have to install anything or change `PATH`. Each release also has a `.sha256` file for checking the download, and the app offers new stable releases itself.
+The installer and the smaller ZIP hold only the app. On first start it downloads what it needs, **mpv, yt-dlp, FFmpeg/ffprobe and Deno** (about 200 MB), straight from each project's GitHub release into the `tools` folder beside the executable, at pinned versions checked by SHA-256. You don't have to install anything or change `PATH`. Each release also has a `.sha256` file for checking the download, and the app offers new stable releases itself.
 
 > [!IMPORTANT]
 > The first start needs internet access to download the tools. Keep the `tools` folder beside `YTDugem.exe`, or they are downloaded again.

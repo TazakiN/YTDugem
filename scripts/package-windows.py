@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Build the portable Windows ZIP: the app alone.
+"""Build the portable Windows ZIPs: the app alone, and the full one with its tools.
 
 The app downloads its tools (mpv, FFmpeg, yt-dlp, Deno) from their own releases on
-first start (src/tools.rs). This script still fetches the same pinned, checksum-verified
-tools into dist/tools, for a build run from target/ and for the smoke tests.
+first start (src/tools.rs). This script fetches the same pinned, checksum-verified
+tools into dist/tools, for the full ZIP (offline use), a build run from target/ and
+the smoke tests.
 Build YTDugem.exe, then run this script. Set SEVENZIP to override the archive
 extractor. No machine-wide installation.
 """
@@ -24,6 +25,7 @@ TOOLS = DIST / "tools"
 EXECUTABLES = ("mpv.exe", "yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "deno.exe")
 TOOLS_TABLE = Path(__file__).with_name("runtime-tools.json")
 PACKAGE = "YTDugem-windows-x86_64"
+FULL = f"{PACKAGE}-full.zip"
 
 
 def load_tools(path=TOOLS_TABLE):
@@ -74,6 +76,17 @@ def write_zip(output, entries):
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
         for file, arcname in entries:
             bundle.write(file, arcname)
+
+
+def full_extras(dist):
+    """What the full ZIP adds to the app: the tools, their record (so the app does not
+    download them again, src/tools.rs) and their licenses."""
+    extras = [(dist / "runtime-sources.json", "YTDugem/runtime-sources.json")]
+    for item in ("tools", "third-party"):
+        for file in sorted((dist / item).rglob("*")):
+            if file.is_file():
+                extras.append((file, (Path("YTDugem") / file.relative_to(dist)).as_posix()))
+    return extras
 
 
 def write_bridge(package_zip, entries, tool_files, out_dir):
@@ -148,6 +161,10 @@ def main():
             if path.name.lower() in EXECUTABLES or path.suffix.lower() == ".dll":
                 shutil.copy2(path, TOOLS / path.name)
                 tool_files.setdefault(name, []).append(TOOLS / path.name)
+            elif path.suffix.lower() in (".txt", ".md") or "license" in path.name.lower() or "copyright" in path.name.lower():
+                dest = DIST / "third-party" / name / path.relative_to(extracted)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, dest)
     for name in EXECUTABLES:
         if not (TOOLS / name).is_file():
             raise RuntimeError(f"Package is missing tools/{name}")
@@ -159,8 +176,10 @@ def main():
     shutil.copy2(ROOT / "NOTICE", DIST / "NOTICE")
     (DIST / "START-HERE.txt").write_text(
         "Extract the ZIP, then double-click YTDugem.exe. No PATH changes or admin installation needed.\n"
-        "On first start YTDugem downloads its audio and download tools (mpv, FFmpeg, yt-dlp, Deno)\n"
-        "from each project's GitHub release into a tools folder beside it, so it needs internet access.\n"
+        "YTDugem plays and saves music with mpv, FFmpeg, yt-dlp and Deno, kept in the tools folder\n"
+        "beside it. The full ZIP already holds them (their licenses are in third-party/). Otherwise\n"
+        "YTDugem downloads them on first start from each project's GitHub release, so it needs\n"
+        "internet access once. Keep the tools folder beside YTDugem.exe.\n"
         "Pinned versions and checksums: source/scripts/runtime-tools.json. YTDugem source: source/.\n"
         + source_lines(tools)
     )
@@ -175,8 +194,10 @@ def main():
     for stale in DIST.glob(f"{PACKAGE}-part-*.zip"):
         stale.unlink()
     write_bridge(output, entries, tool_files, DIST)
-    print(f"Portable package: {output} ({output.stat().st_size / 1e6:.1f} MB)", flush=True)
-    print("Tools for development and smoke tests:", TOOLS, flush=True)
+    full = DIST / FULL
+    write_zip(full, entries + full_extras(DIST))
+    for package in (output, full):
+        print(f"Portable package: {package} ({package.stat().st_size / 1e6:.1f} MB)", flush=True)
 
 
 if __name__ == "__main__":

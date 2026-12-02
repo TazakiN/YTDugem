@@ -49,6 +49,8 @@ long-lived `stable` or `nightly` branches:
      writes the checksums and publishes a GitHub release with generated notes and these files:
    - `YTDugem-windows-x86_64-setup.exe`: the installer
    - `YTDugem-windows-x86_64.zip`: the portable package, the app alone (about 14 MB)
+   - `YTDugem-windows-x86_64-full.zip`: the same with the tools, their licenses and
+     `runtime-sources.json` (about 210 MB), for offline use. The updater never downloads it
    - a `.sha256` for each (`<hash>  <file>`, as `sha256sum` prints it)
    - `YTDugem-windows-x86_64-update.json`: the parts list the updater of 0.4.8 and earlier
      reads (see below)
@@ -99,8 +101,8 @@ powershell -NoProfile -File scripts/build-installer.ps1 -Test
   published as a normal release.
 - The asset names above are matched exactly. Renaming them in `release.yml` or
   `scripts/package-windows.py` makes the dialog fall back to the release page.
-- The ZIP must keep its single top folder `YTDugem/` with `YTDugem.exe` inside, and no `tools`
-  folder. The updater refuses any other package, and leaves the installed `tools` folder alone.
+- The ZIP (not the full one) must keep its single top folder `YTDugem/` with `YTDugem.exe`
+  inside, and no `tools` folder. The updater refuses any other package, and leaves the installed `tools` folder alone.
 - The updater of 0.4.8 and earlier refuses a package without `tools/mpv.exe` and
   `tools/yt-dlp.exe`, but reads `YTDugem-windows-x86_64-update.json` first. That list
   (`scripts/package-windows.py` `write_bridge`) names the portable ZIP as the app part and each
