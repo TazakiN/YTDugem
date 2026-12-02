@@ -356,6 +356,11 @@ pub struct YTDugem {
     hwnd: Option<isize>,
     /// The songs the queue's Clear removed, until Undo puts them back or something is queued.
     cleared_queue: Vec<Track>,
+    /// Where the floating bar's volume button was last drawn: the mouse wheel over it changes
+    /// the volume. Taken before the page is drawn, so the page under the bar does not scroll.
+    volume_wheel_rect: Option<Rect>,
+    /// The volume before Mute, which Unmute goes back to.
+    unmuted_volume: Option<f64>,
     /// Set by Quit (Ctrl+Q, the tray): a close that must not be turned into hide-to-tray.
     quitting: bool,
     /// `--screenshot FILE`: save the window after `SCREENSHOT_FRAMES` frames, then exit.
@@ -701,6 +706,8 @@ impl YTDugem {
             #[cfg(windows)]
             hwnd: None,
             cleared_queue: Vec::new(),
+            volume_wheel_rect: None,
+            unmuted_volume: None,
             quitting: false,
             screenshot: None,
             screenshot_requested: false,
@@ -852,6 +859,21 @@ impl YTDugem {
             self.page = page;
         }
         self.expanded = false;
+    }
+    /// The top bar's Back: the page shown before this one.
+    fn go_back(&mut self) {
+        if let Some(p) = self.nav.pop() {
+            self.page = p;
+        }
+    }
+    /// The mouse's Back button: like Esc while the player or one of its drawers is open,
+    /// otherwise the previous page.
+    fn mouse_back(&mut self, ctx: &egui::Context) {
+        if self.expanded || self.output_open || self.lyrics_sources_open {
+            self.sheet_back(ctx);
+        } else {
+            self.go_back();
+        }
     }
     fn report(&mut self, r: anyhow::Result<()>) {
         if let Err(e) = r {
@@ -2241,7 +2263,10 @@ impl YTDugem {
             return;
         }
         if list.is_empty() {
-            ui.label(RichText::new("No playlists in your library yet").color(MUTED));
+            // A reload (Retry, Refresh) is not an answer yet; the spinner above says it runs.
+            if !self.account_playlists_loading {
+                ui.label(RichText::new("No playlists in your library yet").color(MUTED));
+            }
             return;
         }
         let mut open = None;
@@ -2294,6 +2319,7 @@ impl YTDugem {
         let signed_in = self.account.is_some();
         let account = self.account_playlists.clone();
         let account_error = self.account_playlists_error.is_some();
+        let account_loading = self.account_playlists_loading;
         let mut retry_account = false;
         let locals: Vec<(String, usize)> = self
             .library
@@ -2404,7 +2430,7 @@ impl YTDugem {
                         };
                         ui.add_space(4.0);
                         if items.is_empty() && locals.is_empty() {
-                            if can_use_account && account.is_none() {
+                            if can_use_account && (account.is_none() || account_loading) {
                                 ui.spinner();
                             } else if !(can_use_account && account_error) {
                                 ui.label(
@@ -2713,6 +2739,11 @@ impl YTDugem {
     fn tray_step(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
         {
+            if crate::tray::take_show_request() {
+                if let Some(hwnd) = self.hwnd {
+                    crate::tray::restore_window(hwnd);
+                }
+            }
             let Some(tray) = self.tray.as_mut() else {
                 return;
             };
@@ -4949,9 +4980,7 @@ impl YTDugem {
                     .inner
                     .clicked()
                 {
-                    if let Some(p) = self.nav.pop() {
-                        self.page = p;
-                    }
+                    self.go_back();
                 }
                 let (logo, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
                 widgets::app_icon(ui, logo);
@@ -5119,6 +5148,29 @@ impl YTDugem {
         }
         if r.drag_stopped() || r.clicked() {
             self.save();
+        }
+    }
+    /// Set the volume (0 to 100) from the wheel or Mute, and save it.
+    fn set_volume(&mut self, volume: f64) {
+        let volume = volume.clamp(0.0, 100.0);
+        if (volume - self.library.volume).abs() < 0.01 {
+            return;
+        }
+        self.library.volume = volume;
+        if self.player.is_active() {
+            let result = self.player.volume(volume);
+            self.report(result);
+        }
+        self.save();
+    }
+    /// Mute, or go back to the volume from before Mute (half volume if there is none).
+    fn toggle_mute(&mut self) {
+        if self.library.volume > 0.0 {
+            self.unmuted_volume = Some(self.library.volume);
+            self.set_volume(0.0);
+        } else {
+            let volume = self.unmuted_volume.take().unwrap_or(50.0);
+            self.set_volume(volume);
         }
     }
     fn seekbar(&mut self, ui: &mut egui::Ui, width: f32, id: &str) {
@@ -5715,7 +5767,8 @@ impl YTDugem {
                 ui.label(RichText::new(format!("{} songs", p.tracks.len())).color(MUTED));
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    self.bulk_buttons(ui, &p.name, &p.tracks, None);
+                    let shown = library_view::as_shown(ui.ctx(), &p.tracks, &p.name);
+                    self.bulk_buttons(ui, &p.name, &shown, None);
                     toolbar_divider(ui);
                     if icon_action(ui, true, Icon::Edit, "Rename").clicked() {
                         self.open_playlist_dialog(PlaylistDialog::RenameLocal {
@@ -6343,6 +6396,33 @@ fn pressed_once(i: &egui::InputState, modifiers: egui::Modifiers, key: egui::Key
     })
 }
 
+/// Volume change per mouse-wheel notch.
+const VOLUME_WHEEL_STEP: f64 = 5.0;
+
+/// Wheel notches (up is positive) turned while the pointer is over `rect`. They are taken out of
+/// the input, so nothing under `rect` scrolls with them.
+fn take_wheel_over(i: &mut egui::InputState, rect: Rect) -> f32 {
+    if !i.pointer.hover_pos().is_some_and(|p| rect.contains(p)) {
+        return 0.0;
+    }
+    let notches = i
+        .events
+        .iter()
+        .map(|e| match e {
+            egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                egui::MouseWheelUnit::Line => delta.y,
+                egui::MouseWheelUnit::Point => delta.y / 50.0,
+                egui::MouseWheelUnit::Page => delta.y * 10.0,
+            },
+            _ => 0.0,
+        })
+        .sum();
+    i.events
+        .retain(|e| !matches!(e, egui::Event::MouseWheel { .. }));
+    i.smooth_scroll_delta = Vec2::ZERO;
+    notches
+}
+
 impl YTDugem {
     /// One frame of the window; `eframe::App::ui` without the frame, so tests can drive it.
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -6422,27 +6502,39 @@ impl YTDugem {
         if escape {
             self.sheet_back(ctx);
         }
-        ctx.input_mut(|i| {
-            let play = pressed_once(i, egui::Modifiers::CTRL, egui::Key::Enter);
-            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) && play && !blocked {
-                let tracks = match self.page {
-                    Page::Local => self.library.local.clone(),
-                    Page::Search => self.results.clone(),
-                    Page::Collection => self
-                        .collection
-                        .as_ref()
-                        .map(|c| c.tracks.clone())
-                        .unwrap_or_default(),
-                    _ => vec![],
-                };
-                if !tracks.is_empty() {
-                    self.start_tracks(tracks, 0, "Selection");
-                }
+        if let Some(rect) = self.volume_wheel_rect.take() {
+            let notches = ctx.input_mut(|i| take_wheel_over(i, rect));
+            if notches != 0.0 && !self.dialog_open() {
+                self.set_volume(self.library.volume + f64::from(notches) * VOLUME_WHEEL_STEP);
             }
+        }
+        if !self.dialog_open()
+            && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1))
+        {
+            self.mouse_back(ctx);
+        }
+        let play_first = ctx.input_mut(|i| {
+            let play = pressed_once(i, egui::Modifiers::CTRL, egui::Key::Enter);
             if !blocked && pressed_once(i, egui::Modifiers::NONE, egui::Key::F11) {
                 self.expanded = !self.expanded;
             }
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) && play && !blocked
         });
+        if play_first {
+            let tracks = match self.page {
+                Page::Local => library_view::as_shown(ctx, &self.library.local, "Local music"),
+                Page::Search => self.results.clone(),
+                Page::Collection => self
+                    .collection
+                    .as_ref()
+                    .map(|c| c.tracks.clone())
+                    .unwrap_or_default(),
+                _ => vec![],
+            };
+            if !tracks.is_empty() {
+                self.start_tracks(tracks, 0, "Selection");
+            }
+        }
         if self.expanded && !blocked {
             ctx.input(|i| {
                 for (key, pane) in [
@@ -6471,6 +6563,9 @@ impl YTDugem {
                 }
                 if !i.modifiers.any() && pressed_once(i, egui::Modifiers::NONE, egui::Key::Space) {
                     self.toggle();
+                }
+                if !i.modifiers.any() && pressed_once(i, egui::Modifiers::NONE, egui::Key::M) {
+                    self.toggle_mute();
                 }
             });
         }

@@ -627,3 +627,209 @@ fn queueing_a_song_forgets_the_cleared_queue() {
     h.run_steps(2);
     assert!(h.query_by_label("Put back the 3 cleared songs").is_none());
 }
+
+#[test]
+fn play_and_ctrl_enter_see_the_list_as_filtered() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.library.local = (0..3).map(track).collect();
+    app.page = Page::Local;
+    let mut h = harness(app, 1440.0, 900.0);
+    fn filter(n: &egui_kittest::kittest::AccessKitNode<'_>) -> bool {
+        n.placeholder() == Some("Filter by title, artist or album")
+    }
+    h.get_by(filter).focus();
+    h.run();
+    h.get_by(filter).type_text("pupus");
+    h.run_steps(2);
+    let local = h.state().library.local.clone();
+    let shown = library_view::as_shown(&h.ctx, &local, "Local music");
+    assert_eq!(
+        shown.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+        ["Pupus"]
+    );
+}
+
+#[test]
+fn a_playlist_filter_with_no_match_leaves_nothing_to_play() {
+    use egui_kittest::kittest::{NodeT as _, Queryable};
+    fn filter(n: &egui_kittest::kittest::AccessKitNode<'_>) -> bool {
+        n.placeholder() == Some("Filter by title, artist or album")
+    }
+    let mut app = app();
+    app.library.playlists = vec![store::Playlist {
+        id: "p".into(),
+        name: "Mix".into(),
+        tracks: (0..3).map(track).collect(),
+    }];
+    app.page = Page::Playlist(0);
+    let mut h = harness(app, 1440.0, 900.0);
+    assert!(!h.get_by_label("Play").accesskit_node().is_disabled());
+    h.get_by(filter).focus();
+    h.run();
+    h.get_by(filter).type_text("nothing like this");
+    h.run_steps(3);
+    assert!(h.get_by_label("Play").accesskit_node().is_disabled());
+}
+
+fn settings_show_the_data_folder() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    let folder = app.path.parent().unwrap().display().to_string();
+    app.page = Page::Settings;
+    app.settings_query = "data folder".into();
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Data folder");
+    h.get_by_label(&folder);
+    h.get_by_label("Open");
+}
+
+fn library_with_account_playlists(loading: bool) -> Harness<'static, YTDugem> {
+    let mut app = app();
+    app.account = Some(Account::default());
+    app.account_playlists = Some(vec![]);
+    app.account_playlists_loading = loading;
+    app.page = Page::Library;
+    harness(app, 1440.0, 900.0)
+}
+
+#[test]
+fn reloading_account_playlists_does_not_claim_there_are_none() {
+    use egui_kittest::kittest::Queryable;
+    let h = library_with_account_playlists(true);
+    assert!(h
+        .query_by_label("No playlists in your library yet")
+        .is_none());
+    let h = library_with_account_playlists(false);
+    h.get_by_label("No playlists in your library yet");
+}
+
+#[test]
+fn add_to_playlist_waits_for_a_reload_of_account_playlists() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.account = Some(Account::default());
+    app.account_playlists = Some(vec![]);
+    app.account_playlists_loading = true;
+    app.playlist_dialog = Some(PlaylistDialog::AddTo {
+        track: Track {
+            id: "a".into(),
+            source: "https://music.youtube.com/watch?v=a".into(),
+            ..Default::default()
+        },
+    });
+    let h = harness(app, 1440.0, 900.0);
+    assert!(h
+        .query_by_label("No playlists yet. Make one and this song goes straight into it.")
+        .is_none());
+}
+
+fn wheel(h: &mut Harness<'_, YTDugem>, notches: f32) {
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::Vec2::new(0.0, notches),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+}
+
+fn mouse_back(h: &mut Harness<'_, YTDugem>) {
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: egui::Pos2::new(700.0, 400.0),
+            button: egui::PointerButton::Extra1,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(2);
+}
+
+#[test]
+fn the_wheel_over_the_volume_button_changes_the_volume() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.library.volume = 40.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Volume 40").hover();
+    h.run();
+    wheel(&mut h, 2.0);
+    assert_eq!(h.state().library.volume, 50.0);
+    wheel(&mut h, -20.0);
+    assert_eq!(h.state().library.volume, 0.0, "stops at silence");
+}
+
+#[test]
+fn the_wheel_elsewhere_leaves_the_volume() {
+    let mut app = app();
+    app.library.volume = 40.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.hover_at(egui::Pos2::new(700.0, 400.0));
+    h.run();
+    wheel(&mut h, 2.0);
+    assert_eq!(h.state().library.volume, 40.0);
+}
+
+#[test]
+fn m_mutes_and_unmutes() {
+    let mut app = app();
+    app.library.volume = 70.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.key_press(egui::Key::M);
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 0.0);
+    h.key_press(egui::Key::M);
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 70.0);
+}
+
+#[test]
+fn the_volume_popup_has_a_mute_button() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.library.volume = 70.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Volume 70").click();
+    h.run_steps(2);
+    h.get_by_label("Mute (M)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 0.0);
+    h.get_by_label("Unmute (M)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 70.0);
+}
+
+#[test]
+fn mouse_back_returns_to_the_previous_page() {
+    let mut app = app();
+    let home = app.page.clone();
+    app.navigate(Page::Local);
+    let mut h = harness(app, 1440.0, 900.0);
+    mouse_back(&mut h);
+    assert_eq!(h.state().page, home);
+    assert!(h.state().nav.is_empty());
+}
+
+#[test]
+fn mouse_back_closes_the_player_sheet_before_leaving_the_page() {
+    let mut app = app();
+    app.navigate(Page::Local);
+    app.expanded = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.run_steps(30);
+    mouse_back(&mut h);
+    assert!(!h.state().expanded);
+    assert_eq!(h.state().page, Page::Local, "the page stays");
+}
+
+#[test]
+fn mouse_back_leaves_a_dialog_alone() {
+    let mut app = app();
+    app.navigate(Page::Local);
+    app.stats.confirm_clear = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    mouse_back(&mut h);
+    assert_eq!(h.state().page, Page::Local);
+}
