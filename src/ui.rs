@@ -56,6 +56,8 @@ const TOAST_TEXT_WIDTH: f32 = 280.0;
 const ERROR_REPEAT_QUIET: Duration = Duration::from_secs(60);
 /// At most this many errors stay on screen until clicked; more of them hide on their own.
 const MAX_STICKY_ERRORS: usize = 5;
+/// Songs skipped for failing to play, one after another, before playback stops instead.
+const MAX_FAILED_IN_A_ROW: u32 = 3;
 const TOP_BAR_HEIGHT: f32 = 64.0;
 /// The top bar's search field at its widest.
 const SEARCH_WIDTH: f32 = 560.0;
@@ -354,6 +356,8 @@ pub struct YTDugem {
     tray: Option<crate::tray::Tray>,
     #[cfg(windows)]
     hwnd: Option<isize>,
+    /// Songs that failed to play one after another; see `playback_failed`.
+    failed_in_a_row: u32,
     /// Set by Quit (Ctrl+Q, the tray): a close that must not be turned into hide-to-tray.
     quitting: bool,
     /// `--screenshot FILE`: save the window after `SCREENSHOT_FRAMES` frames, then exit.
@@ -698,6 +702,7 @@ impl YTDugem {
             tray: None,
             #[cfg(windows)]
             hwnd: None,
+            failed_in_a_row: 0,
             quitting: false,
             screenshot: None,
             screenshot_requested: false,
@@ -1295,8 +1300,28 @@ impl YTDugem {
                 self.status.paused = true;
                 self.status.ended = true;
                 self.fade = None;
-                self.toast_error(format!("Playback failed: {e}"));
+                self.playback_failed(&format!("could not be played ({e})"));
             }
+        }
+    }
+    /// The playing song failed, `why` saying how ("could not be opened"). One toast says so.
+    /// With more queued, playback moves on, so one dead link does not end an unattended queue;
+    /// after `MAX_FAILED_IN_A_ROW` failures in a row (offline, signed out) it stops instead.
+    fn playback_failed(&mut self, why: &str) {
+        self.failed_in_a_row += 1;
+        let title = self
+            .current
+            .as_ref()
+            .map_or_else(|| "The song".to_owned(), |t| format!("\"{}\"", t.title));
+        if self.failed_in_a_row < MAX_FAILED_IN_A_ROW && !self.library.queue.is_empty() {
+            self.toast_error(format!("Skipped {title}, which {why}."));
+            self.next(false);
+        } else {
+            self.failed_in_a_row = 0;
+            self.stop();
+            self.toast_error(format!(
+                "{title} {why}. Check your connection or sign-in, then try again."
+            ));
         }
     }
     fn next(&mut self, automatic: bool) {
@@ -4711,8 +4736,13 @@ impl YTDugem {
                 self.status = s;
                 // Before a finished track moves on, so its last moments count.
                 self.track_listen();
-                if let Some(error) = self.player.take_error() {
+                // A failed open also rejects mpv's later commands; its own toast says enough.
+                let error = self.player.take_error();
+                if let Some(error) = error.filter(|_| !s.errored) {
                     self.toast_error(error);
+                }
+                if !s.errored && s.position > 1.0 {
+                    self.failed_in_a_row = 0;
                 }
                 if s.errored {
                     // A cached stream URL that failed must not be reused on the next try.
@@ -4723,8 +4753,7 @@ impl YTDugem {
                         self.reopened = Some((t.key().to_owned(), Instant::now()));
                         self.play(t);
                     } else {
-                        self.stop();
-                        self.toast_error("Audio could not be opened. Check your connection or sign-in, then try again.");
+                        self.playback_failed("could not be opened");
                     }
                 } else if s.ended {
                     self.next(true);
@@ -8078,6 +8107,63 @@ mod stale_result_tests {
             source: "https://music.youtube.com/watch?v=a".into(),
             ..Default::default()
         }
+    }
+
+    fn local(name: &str) -> Track {
+        Track {
+            id: name.into(),
+            title: name.into(),
+            source: format!("/nonexistent-ytdugem-test/{name}.flac"),
+            ..Default::default()
+        }
+    }
+
+    fn fail_current(app: &mut YTDugem) {
+        let t = app.current.clone().unwrap();
+        deliver(app, Event::Playing(app.play_request, t, Err("gone".into())));
+    }
+
+    fn toasts(app: &YTDugem) -> Vec<&str> {
+        app.toast_queue.iter().map(|t| t.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_song_that_cannot_play_is_skipped_with_one_toast() {
+        let mut app = app();
+        app.current = Some(local("a"));
+        app.library.queue = vec![local("b"), local("c")];
+        fail_current(&mut app);
+        assert_eq!(app.current.as_ref().map(|t| t.title.as_str()), Some("b"));
+        assert_eq!(
+            toasts(&app),
+            ["Skipped \"a\", which could not be played (gone)."]
+        );
+    }
+
+    #[test]
+    fn failures_in_a_row_stop_instead_of_running_through_the_queue() {
+        let mut app = app();
+        app.current = Some(local("a"));
+        app.library.queue = (0..5).map(|i| local(&format!("q{i}"))).collect();
+        for _ in 0..MAX_FAILED_IN_A_ROW {
+            fail_current(&mut app);
+        }
+        assert_eq!(app.library.queue.len(), 3, "two skipped, then it stopped");
+        assert!(app.status.ended);
+        assert_eq!(toasts(&app).len(), 3);
+        assert!(toasts(&app)[2].ends_with("Check your connection or sign-in, then try again."));
+    }
+
+    #[test]
+    fn a_failure_with_nothing_queued_stops_with_one_toast() {
+        let mut app = app();
+        app.current = Some(local("a"));
+        fail_current(&mut app);
+        assert!(app.status.ended);
+        assert_eq!(
+            toasts(&app),
+            ["\"a\" could not be played (gone). Check your connection or sign-in, then try again."]
+        );
     }
 
     #[test]
