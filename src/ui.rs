@@ -7116,17 +7116,27 @@ fn draw_image(ui: &mut egui::Ui, url: &str, r: Rect, texture: Option<&egui::Text
             .corner_radius(8.0)
             .paint_at(ui, r);
     } else if url.starts_with("https://") {
-        web_image(web_uri())
+        let image = web_image(web_uri())
             .fit_to_exact_size(r.size())
-            .corner_radius(8.0)
-            .paint_at(ui, r);
+            .corner_radius(8.0);
+        // egui paints a failed picture as a red warning sign; it gets the plain cover instead.
+        if image.load_for_size(ui.ctx(), r.size()).is_err() {
+            placeholder_cover(ui, r);
+        } else {
+            image.paint_at(ui, r);
+        }
     } else {
-        ui.painter()
-            .rect_filled(r, 8.0, Color32::from_rgb(51, 53, 48));
-        // The shorter side: a 16:9 card shrunk by its width would turn inside out.
-        let inset = r.width().min(r.height()) * 0.3;
-        widgets::paint(ui.painter(), Icon::Logo, r.shrink(inset), MUTED);
+        placeholder_cover(ui, r);
     }
+}
+
+/// The cover drawn where there is no picture: the app's logo on a dark tile.
+fn placeholder_cover(ui: &egui::Ui, r: Rect) {
+    ui.painter()
+        .rect_filled(r, 8.0, Color32::from_rgb(51, 53, 48));
+    // The shorter side: a 16:9 card shrunk by its width would turn inside out.
+    let inset = r.width().min(r.height()) * 0.3;
+    widgets::paint(ui.painter(), Icon::Logo, r.shrink(inset), MUTED);
 }
 
 /// How long a web picture stays loaded after it was last drawn.
@@ -8306,5 +8316,34 @@ mod stale_result_tests {
         assert!(!app.translating);
         deliver(&mut app, Event::Translated(5, Err("late".into())));
         assert!(app.toast_queue.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    /// The text painted when drawing a cover from `url` that cannot load.
+    fn painted_text(url: &str) -> String {
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let r = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::splat(120.0));
+            draw_image(ui, url, r, None);
+        });
+        let mut output = output;
+        output.textures_delta.clear();
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                text.push_str(t.galley.text());
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_cover_that_fails_to_load_shows_no_warning_sign() {
+        let text = painted_text("https://example.invalid/cover.jpg");
+        assert!(!text.contains('⚠'), "painted {text:?}");
     }
 }
