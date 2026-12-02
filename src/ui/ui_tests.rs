@@ -776,6 +776,7 @@ fn a_playlist_filter_with_no_match_leaves_nothing_to_play() {
     assert!(h.get_by_label("Play").accesskit_node().is_disabled());
 }
 
+#[test]
 fn settings_show_the_data_folder() {
     use egui_kittest::kittest::Queryable;
     let mut app = app();
