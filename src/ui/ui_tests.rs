@@ -911,3 +911,33 @@ fn scrolling_the_lyrics_pauses_following_the_song() {
     assert!(h.state().lyrics_scrolled_at.is_none());
     assert!(h.state().active_lyric.is_some());
 }
+
+fn opening_song() -> Harness<'static, YTDugem> {
+    let mut app = app();
+    app.current = Some(track(0));
+    app.loading = true;
+    harness(app, 1440.0, 900.0)
+}
+
+#[test]
+fn space_while_a_song_opens_chooses_to_start_paused() {
+    let mut h = opening_song();
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert!(h.state().pause_when_ready);
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert!(!h.state().pause_when_ready);
+}
+
+#[test]
+fn the_spinner_is_a_play_pause_button_while_a_song_opens() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = opening_song();
+    h.get_by_label("Opening · Space to start paused").click();
+    h.run_steps(2);
+    assert!(h.state().pause_when_ready);
+    h.get_by_label("Starts paused · Space to play").click();
+    h.run_steps(2);
+    assert!(!h.state().pause_when_ready);
+}
