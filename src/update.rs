@@ -293,9 +293,12 @@ fn stage_parts(
     Ok(())
 }
 
-/// A relative path that stays inside the folder it is joined to.
+/// A relative path that stays inside the folder it is joined to. Drive
+/// letters, stream names and backslashes are refused on every platform,
+/// since the package is extracted on Windows.
 fn is_plain_relative(path: &str) -> bool {
     !path.is_empty()
+        && !path.contains([':', '\\'])
         && Path::new(path)
             .components()
             .all(|c| matches!(c, std::path::Component::Normal(_)))
@@ -751,6 +754,8 @@ mod tests {
         for path in [
             "../outside.exe",
             "C:/Windows/x.exe",
+            "C:x.exe",
+            "tools\\..\\..\\x",
             "/etc/x",
             "tools/../../x",
             "",
