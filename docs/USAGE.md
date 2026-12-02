@@ -163,7 +163,7 @@ Listening stats are kept in `stats.json` beside `library.json`, never in the lib
 
 Account credentials are stored separately in `auth/` beside the library. They are protected with Windows DPAPI on Windows and with 0700/0600 directory and file permissions on Unix. Manual cookies grant account access, so never share them.
 
-Sign-in uses a separate temporary browser profile, not the cookies from your normal browser. Chrome, Edge or Chromium must be installed for browser sign-in, and Google may restrict automated browser login. Logging out removes the saved session. Playback that is already running may keep its private temporary cookie file until the player stops.
+Sign-in uses a separate temporary browser profile, not the cookies from your normal browser. Chrome, Edge or Chromium must be installed for browser sign-in, and Google may restrict automated browser login. Logging out removes the saved session, after a confirmation. Playback that is already running may keep its private temporary cookie file until the player stops.
 
 A playback diagnostic for a local file or HTTPS stream is built in:
 
