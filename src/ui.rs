@@ -5712,7 +5712,8 @@ impl YTDugem {
                 ui.label(RichText::new(format!("{} songs", p.tracks.len())).color(MUTED));
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    self.bulk_buttons(ui, &p.name, &p.tracks, None);
+                    let shown = library_view::as_shown(ui.ctx(), &p.tracks, &p.name);
+                    self.bulk_buttons(ui, &p.name, &shown, None);
                     toolbar_divider(ui);
                     if icon_action(ui, true, Icon::Edit, "Rename").clicked() {
                         self.open_playlist_dialog(PlaylistDialog::RenameLocal {
@@ -6419,27 +6420,28 @@ impl YTDugem {
         if escape {
             self.sheet_back(ctx);
         }
-        ctx.input_mut(|i| {
+        let play_first = ctx.input_mut(|i| {
             let play = pressed_once(i, egui::Modifiers::CTRL, egui::Key::Enter);
-            if i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) && play && !blocked {
-                let tracks = match self.page {
-                    Page::Local => self.library.local.clone(),
-                    Page::Search => self.results.clone(),
-                    Page::Collection => self
-                        .collection
-                        .as_ref()
-                        .map(|c| c.tracks.clone())
-                        .unwrap_or_default(),
-                    _ => vec![],
-                };
-                if !tracks.is_empty() {
-                    self.start_tracks(tracks, 0, "Selection");
-                }
-            }
             if !blocked && pressed_once(i, egui::Modifiers::NONE, egui::Key::F11) {
                 self.expanded = !self.expanded;
             }
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) && play && !blocked
         });
+        if play_first {
+            let tracks = match self.page {
+                Page::Local => library_view::as_shown(ctx, &self.library.local, "Local music"),
+                Page::Search => self.results.clone(),
+                Page::Collection => self
+                    .collection
+                    .as_ref()
+                    .map(|c| c.tracks.clone())
+                    .unwrap_or_default(),
+                _ => vec![],
+            };
+            if !tracks.is_empty() {
+                self.start_tracks(tracks, 0, "Selection");
+            }
+        }
         if self.expanded && !blocked {
             ctx.input(|i| {
                 for (key, pane) in [
