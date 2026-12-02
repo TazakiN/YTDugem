@@ -591,6 +591,19 @@ fn a_long_error_toast_closes_from_its_cross() {
     assert!(h.state().toasts.is_empty());
 }
 
+#[test]
+fn settings_show_the_data_folder() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    let folder = app.path.parent().unwrap().display().to_string();
+    app.page = Page::Settings;
+    app.settings_query = "data folder".into();
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Data folder");
+    h.get_by_label(&folder);
+    h.get_by_label("Open");
+}
+
 fn library_with_account_playlists(loading: bool) -> Harness<'static, YTDugem> {
     let mut app = app();
     app.account = Some(Account::default());

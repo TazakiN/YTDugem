@@ -492,12 +492,13 @@ impl YTDugem {
         }
     }
 
-    /// Settings › Privacy: recording stats and the recent-search list.
+    /// Settings › Privacy: recording stats, the recent-search list and where they are kept.
     pub(super) fn privacy_settings(&mut self, ui: &mut egui::Ui, query: &str) -> bool {
         let rows = [
             "Record listening stats",
             "Listening stats",
             "Recent searches",
+            "Data folder",
         ];
         let Some(q) = group_query(query, "Privacy", &rows) else {
             return false;
@@ -548,9 +549,36 @@ impl YTDugem {
                     },
                 );
             }
+            if hit(&q, rows[3]) {
+                let folder = self.path.parent().unwrap_or(&self.path).to_path_buf();
+                let shown = folder.display().to_string();
+                setting_row(ui, rows[3], &shown, |ui| {
+                    if ui.button("Open").clicked() {
+                        let result = open_folder(&folder);
+                        self.report(result);
+                    }
+                });
+            }
         });
         true
     }
+}
+
+/// Show `folder` in Explorer (on Linux, the default file manager).
+fn open_folder(folder: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    #[cfg(windows)]
+    let program = std::path::PathBuf::from(
+        std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+    )
+    .join("explorer.exe");
+    #[cfg(not(windows))]
+    let program = std::path::PathBuf::from("xdg-open");
+    std::process::Command::new(program)
+        .arg(folder)
+        .spawn()
+        .context("Could not open the data folder")?;
+    Ok(())
 }
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
