@@ -206,7 +206,12 @@ pub(super) enum CardAction {
 
 /// One shelf card `width` wide: square artwork, a 16:9 video frame, or a round artist photo,
 /// with its title and a subtitle whose artist names link to their pages.
-pub(super) fn card(ui: &mut egui::Ui, item: &ShelfItem, width: f32) -> Option<CardAction> {
+pub(super) fn card(
+    app: &mut YTDugem,
+    ui: &mut egui::Ui,
+    item: &ShelfItem,
+    width: f32,
+) -> Option<CardAction> {
     let round = item.is_artist();
     let art_height = if item.wide { width * 9.0 / 16.0 } else { width };
     let mut action = None;
@@ -242,19 +247,24 @@ pub(super) fn card(ui: &mut egui::Ui, item: &ShelfItem, width: f32) -> Option<Ca
         } else {
             egui::Layout::top_down(Align::Min)
         };
-        ui.with_layout(layout, |ui| {
-            if ui
-                .add(
+        let title = ui
+            .with_layout(layout, |ui| {
+                ui.add(
                     egui::Label::new(heading(&item.title, 15.0))
                         .truncate()
                         .sense(egui::Sense::click()),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                action = Some(CardAction::Open(item.clone()));
-            }
-        });
+            })
+            .inner;
+        if title.clicked() {
+            action = Some(CardAction::Open(item.clone()));
+        }
+        // A song's card, right-clicked on its artwork or title, opens the song menu.
+        if let Some(track) = item.track() {
+            let target = response.union(title);
+            app.track_popup(egui::Popup::context_menu(&target), &track);
+        }
         if !item.subtitle.is_empty() {
             let (line, line_response) =
                 ui.allocate_exact_size(Vec2::new(width, 18.0), egui::Sense::hover());
@@ -328,6 +338,7 @@ fn page_offset(offset: f32, pitch: f32, visible: usize, max: f32, forward: bool)
 /// A row of cards sized to fill the width, scrolled sideways a page at a time by the arrows
 /// over its ends (or by touchpad and drag).
 pub(super) fn card_row(
+    app: &mut YTDugem,
     ui: &mut egui::Ui,
     items: &[ShelfItem],
     salt: impl std::hash::Hash + std::fmt::Debug,
@@ -360,7 +371,7 @@ pub(super) fn card_row(
                     } else {
                         square
                     };
-                    if let Some(a) = card(ui, item, w) {
+                    if let Some(a) = card(app, ui, item, w) {
                         action = Some(a);
                     }
                 });
@@ -948,7 +959,7 @@ impl YTDugem {
             }
         });
         ui.add_space(10.0);
-        if let Some(action) = card_row(ui, &shelf.items, (&page.browse_id, i)) {
+        if let Some(action) = card_row(self, ui, &shelf.items, (&page.browse_id, i)) {
             self.card_clicked(action);
         }
         ui.add_space(30.0);
@@ -978,7 +989,7 @@ impl YTDugem {
                         for (i, item) in chunk.iter().enumerate() {
                             ui.push_id(row * columns + i, |ui| {
                                 let width = if item.wide { WIDE_CARD } else { CARD };
-                                if let Some(a) = card(ui, item, width) {
+                                if let Some(a) = card(self, ui, item, width) {
                                     action = Some(a);
                                 }
                             });
@@ -1016,7 +1027,9 @@ impl YTDugem {
             ui.add_space(10.0);
             ui.label(heading(title, 20.0));
             ui.add_space(8.0);
-            if let Some(action) = card_row(ui, &items[..items.len().min(10)], ("search", title)) {
+            if let Some(action) =
+                card_row(self, ui, &items[..items.len().min(10)], ("search", title))
+            {
                 self.card_clicked(action);
             }
             ui.add_space(8.0);

@@ -1045,3 +1045,89 @@ fn the_spinner_is_a_play_pause_button_while_a_song_opens() {
     h.run_steps(2);
     assert!(!h.state().pause_when_ready);
 }
+
+/// The song menu's entries that only the player's menu used to have.
+fn assert_full_song_menu(h: &Harness<'static, YTDugem>) {
+    use egui_kittest::kittest::{NodeT as _, Queryable};
+    for label in ["Play next", "Add to queue", "Add to playlist", "Download"] {
+        h.get_by_label(label);
+    }
+    for label in ["Start radio", "Open album", "Open artist"] {
+        assert!(
+            !h.get_by_label(label).accesskit_node().is_disabled(),
+            "{label} is offered"
+        );
+    }
+}
+
+#[test]
+fn a_song_rows_menu_offers_radio_album_and_artist() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.page = Page::History;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.query_all_by_label("···").next().unwrap().click();
+    h.run_steps(2);
+    assert_full_song_menu(&h);
+}
+
+#[test]
+fn a_right_clicked_song_card_opens_the_song_menu() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(app(), 1440.0, 2000.0);
+    h.get_by_label("Video 1").click_secondary();
+    h.run_steps(2);
+    assert_full_song_menu(&h);
+}
+
+#[test]
+fn a_right_clicked_album_card_has_no_song_menu() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(app(), 1440.0, 2000.0);
+    h.get_by_label("Album 1").click_secondary();
+    h.run_steps(2);
+    assert!(h.query_by_label("Start radio").is_none());
+}
+
+#[test]
+fn a_right_clicked_song_top_result_opens_the_song_menu() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = search_app();
+    app.artists.results.clear();
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Kangen").click_secondary();
+    h.run_steps(2);
+    assert_full_song_menu(&h);
+}
+
+#[test]
+fn a_right_clicked_top_song_in_stats_opens_the_song_menu() {
+    use egui_kittest::kittest::{NodeT as _, Queryable};
+    let mut app = app();
+    app.stats.log.events = vec![crate::stats::PlayEvent {
+        track: track(0),
+        at: crate::stats::now(),
+        listened: 120.0,
+    }];
+    app.page = Page::Stats;
+    let mut h = harness(app, 1440.0, 2000.0);
+    // The Wrapped card names the song too; the Top songs row is the button.
+    h.query_all_by_label("Kangen")
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+        .unwrap()
+        .click_secondary();
+    h.run_steps(2);
+    assert_full_song_menu(&h);
+}
+
+#[test]
+fn queueing_from_a_song_menu_says_so() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness(app(), 1440.0, 2000.0);
+    h.get_by_label("Video 1").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Add to queue").click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.queue.len(), 1);
+    assert_eq!(h.state().toasts.len(), 1);
+}

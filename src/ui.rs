@@ -181,6 +181,8 @@ enum Event {
     Translated(u64, Result<Translation, String>),
     Romanized(u64, String, Result<Romanization, String>),
     SongInfo(u64, String, Result<services::SongInfo, String>),
+    /// A song menu's Open album lookup (request), for the song it was asked for.
+    AlbumLookup(u64, Track, Result<services::SongInfo, String>),
     /// A rating sent for a track under (account epoch); carries the rating it replaced, to
     /// restore on failure.
     Rated(
@@ -446,6 +448,7 @@ pub struct YTDugem {
     /// Rating and album/artist pages of (track key), for the sheet's like button and menu.
     song_info: Option<(String, services::SongInfo)>,
     song_info_request: u64,
+    album_lookup_request: u64,
     /// Bumped whenever the account changes, so ratings and liked songs of another account are
     /// dropped when they arrive.
     account_epoch: u64,
@@ -774,6 +777,7 @@ impl YTDugem {
             output_open: false,
             song_info: None,
             song_info_request: 0,
+            album_lookup_request: 0,
             account_epoch: 0,
             liked_songs: None,
             liked_songs_loading: false,
@@ -4732,6 +4736,7 @@ impl YTDugem {
                 Event::Artist(epoch, id, r) => self.artist_loaded(epoch, id, r),
                 Event::ArtistGrid(target, r) => self.grid_loaded(target, r),
                 Event::ArtistLookup(id, name, r) => self.artist_found(id, name, r),
+                Event::AlbumLookup(id, track, r) => self.album_found(id, track, r),
                 Event::ArtistQueue(id, origin, r) => self.artist_queue_loaded(id, origin, r),
                 Event::ArtistSubscribed(id, subscribed, r) => {
                     self.subscription_changed(id, subscribed, r)
@@ -5412,8 +5417,10 @@ impl YTDugem {
             }
         }
     }
-    /// A song's menu entries, grouped and drawn like the player's menu (`sheet_menu`).
+    /// A song's menu entries, grouped and drawn like the player's menu (`sheet_menu`). Every
+    /// surface that shows one song (rows, cards, the top result, top songs) opens this menu.
     fn track_menu(&mut self, ui: &mut egui::Ui, track: &Track) {
+        let youtube = is_youtube_track(track);
         self.rating_menu(ui, track);
         self.playlist_menu(ui, track);
         sheet_menu::separator(ui);
@@ -5421,14 +5428,28 @@ impl YTDugem {
             self.download(track.clone());
             ui.close();
         }
+        if sheet_menu::menu_row(ui, Icon::Radio, "Start radio", None, youtube) {
+            self.start_radio(track.clone());
+            ui.close();
+        }
         if sheet_menu::menu_row(ui, Icon::PlayNext, "Play next", None, true) {
-            self.library.queue.insert(0, track.clone());
-            self.save();
+            self.play_next(track.clone());
             ui.close();
         }
         if sheet_menu::menu_row(ui, Icon::AddToQueue, "Add to queue", None, true) {
-            self.library.queue.push(track.clone());
-            self.save();
+            self.add_to_queue(track.clone());
+            ui.close();
+        }
+        sheet_menu::separator(ui);
+        if sheet_menu::menu_row(ui, Icon::Disc, "Open album", None, youtube) {
+            self.open_track_album(track);
+            ui.close();
+        }
+        let credited = artist::track_credit(track).into_iter().find_map(|(_, l)| l);
+        if sheet_menu::menu_row(ui, Icon::Person, "Open artist", None, credited.is_some()) {
+            if let Some(link) = credited {
+                self.open_artist_link(link);
+            }
             ui.close();
         }
         if self.page == Page::Downloads {
@@ -5719,7 +5740,8 @@ impl YTDugem {
                 ui.label(RichText::new(&shelf.subtitle).color(MUTED));
             }
             ui.add_space(10.0);
-            if let Some(action) = artist::card_row(ui, &shelf.items, ("shelf", salt, shelf_i)) {
+            if let Some(action) = artist::card_row(self, ui, &shelf.items, ("shelf", salt, shelf_i))
+            {
                 self.card_clicked(action);
             }
             ui.add_space(34.0);
@@ -8464,8 +8486,7 @@ mod stale_result_tests {
             "x",
         );
         app.set_shuffle(true);
-        // What the row menu's Play next does.
-        app.library.queue.insert(0, local_tracks(&["z"]).remove(0));
+        app.play_next(local_tracks(&["z"]).remove(0));
         app.next(false);
         assert_eq!(current_id(&app), "z");
     }
@@ -8534,6 +8555,16 @@ mod stale_result_tests {
 
     fn toasts(app: &YTDugem) -> Vec<&str> {
         app.toast_queue.iter().map(|t| t.text.as_str()).collect()
+    }
+
+    #[test]
+    fn queue_actions_say_where_the_song_went() {
+        let mut app = app();
+        app.library.queue = local_tracks(&["a"]);
+        app.play_next(local_tracks(&["n"]).remove(0));
+        app.add_to_queue(local_tracks(&["q"]).remove(0));
+        assert_eq!(queue_ids(&app), ["n", "a", "q"]);
+        assert_eq!(toasts(&app), ["Plays next", "Added to queue"]);
     }
 
     #[test]
