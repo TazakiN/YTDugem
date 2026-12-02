@@ -302,7 +302,8 @@ pub struct YTDugem {
     lyrics_probe: sheet_lyrics::Probe,
     /// The "Choose lyrics provider" drawer over the player sheet.
     lyrics_sources_open: bool,
-    follow_lyrics: bool,
+    /// When the lyrics were last scrolled by hand; following the song waits for a while after.
+    lyrics_scrolled_at: Option<Instant>,
     active_lyric: Option<usize>,
     cover: Option<egui::TextureHandle>,
     backdrop: Option<live_glass::Backdrop>,
@@ -657,7 +658,7 @@ impl YTDugem {
             lyrics_request: 0,
             lyrics_probe: Default::default(),
             lyrics_sources_open: false,
-            follow_lyrics: true,
+            lyrics_scrolled_at: None,
             active_lyric: None,
             cover: None,
             backdrop: None,
