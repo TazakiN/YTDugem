@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode};
 const USAGE: &str = "Usage: cargo xtask <command>
 
 Commands:
-  ci                         fmt check, clippy, tests, release build
+  ci                         fmt check, clippy, tests, packaging script tests, release build
   package [args...]          run scripts/package-windows.py (args forwarded)
   smoke [--ui] [--playback] [--online] [--real-audio]
                              Windows smoke tests (default: all three scripts)
@@ -70,8 +70,25 @@ fn ci() -> Result<(), String> {
         &["clippy", "--workspace", "--locked", "--", "-D", "warnings"],
     )?;
     run(&cargo, &["test", "--workspace", "--locked"])?;
+    // CI also checks the packaging scripts; without Python they are skipped, and said so.
+    match python() {
+        Ok((program, prefix)) => {
+            for script in PYTHON_CHECKS {
+                let mut args = prefix.clone();
+                args.push(script);
+                run(&program, &args)?;
+            }
+        }
+        Err(e) => eprintln!("xtask: skipping the packaging script checks: {e}"),
+    }
     run(&cargo, &["build", "--release", "--locked"])
 }
+
+/// The packaging script tests that CI runs (`.github/workflows/build.yml`).
+const PYTHON_CHECKS: [&str; 2] = [
+    "scripts/test-package-windows.py",
+    "scripts/test-update-runtime.py",
+];
 
 fn python() -> Result<(String, Vec<&'static str>), String> {
     if let Ok(custom) = env::var("PYTHON") {
