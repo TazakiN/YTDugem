@@ -336,9 +336,93 @@ pub fn restore_window(hwnd: isize) {
     }
 }
 
+/// Set when a second launch asked this app to show its window; see [`take_show_request`].
+static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The event a second launch sets to bring this app's window back. One app runs per library, so
+/// the name comes from the library path. It is hashed because event names cannot hold `\`.
+fn show_event_name(library: &std::path::Path) -> Vec<u16> {
+    let path = library.to_string_lossy().to_lowercase();
+    let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("Local\\YTDugem-show-{hash:016x}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
+}
+
+/// Wait in the background for a second launch of the app with this library.
+pub fn listen_for_second_launch(library: &std::path::Path) {
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    let name = show_event_name(library);
+    // SAFETY: `name` is NUL-terminated; the auto-reset event lives as long as the app.
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if event.is_null() {
+        return;
+    }
+    let event = event as isize;
+    std::thread::spawn(move || loop {
+        // SAFETY: the handle is never closed, so it stays valid for this thread.
+        let woke = unsafe { WaitForSingleObject(event as _, INFINITE) };
+        if woke != windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
+            return;
+        }
+        SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// Ask the app already running with this library to show its window. False when no app of this
+/// version is listening, for example an older one.
+pub fn show_running(library: &std::path::Path) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    let name = show_event_name(library);
+    // SAFETY: `name` is NUL-terminated; the handle is closed before returning.
+    unsafe {
+        let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if event.is_null() {
+            return false;
+        }
+        // This launch came from the user, so it may hand the foreground to the running app.
+        AllowSetForegroundWindow(ASFW_ANY);
+        let set = SetEvent(event) != 0;
+        CloseHandle(event);
+        set
+    }
+}
+
+/// Whether a second launch asked for the window since the last call.
+pub fn take_show_request() -> bool {
+    SHOW_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_launch_reaches_the_app_with_the_same_library() {
+        let library = std::env::temp_dir().join(format!(
+            "ytdugem-show-test-{}\\library.json",
+            std::process::id()
+        ));
+        let other = library.with_file_name("other.json");
+        assert!(!show_running(&library), "nothing listens yet");
+        listen_for_second_launch(&library);
+        assert!(!show_running(&other));
+        assert!(show_running(&library));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !take_show_request() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "request never arrived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!take_show_request(), "one launch, one request");
+    }
 
     #[test]
     fn clip_keeps_short_text_and_ellipsizes_long_text() {
