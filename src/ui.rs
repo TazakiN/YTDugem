@@ -2710,6 +2710,11 @@ impl YTDugem {
     fn tray_step(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
         {
+            if crate::tray::take_show_request() {
+                if let Some(hwnd) = self.hwnd {
+                    crate::tray::restore_window(hwnd);
+                }
+            }
             let Some(tray) = self.tray.as_mut() else {
                 return;
             };
