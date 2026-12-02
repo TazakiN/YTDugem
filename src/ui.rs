@@ -65,14 +65,16 @@ const CONTENT_WIDTH: f32 = 1240.0;
 #[derive(Clone, Debug, PartialEq, Hash)]
 enum Page {
     Home,
-    Explore,
+    /// Explore's landing page or one of its sub-pages.
+    Explore(explore::View),
     Library,
-    Search,
+    /// The results of a submitted query.
+    Search(String),
     History,
     Downloads,
     Local,
     Playlist(usize),
-    Collection,
+    Collection(CollectionKey),
     Artist(String),
     /// A "See all" grid of an artist shelf.
     ArtistGrid(services::artist::BrowseTarget),
@@ -80,22 +82,41 @@ enum Page {
     /// Listening stats and the yearly Wrapped card.
     Stats,
 }
+/// The browse request behind an album or playlist page.
+#[derive(Clone, Debug, PartialEq, Hash)]
+struct CollectionKey {
+    browse_id: String,
+    params: Option<String>,
+}
+
+/// A collection or search page as it was left, so Back shows it again without a fetch.
+enum Shown {
+    Collection(Box<Collection>),
+    Search {
+        results: Vec<Track>,
+        artists: Vec<ShelfItem>,
+        playlists: Vec<ShelfItem>,
+    },
+}
+
 /// The top bar's tabs, in order.
 const TABS: [(Page, &str); 3] = [
     (Page::Home, "Home"),
-    (Page::Explore, "Explore"),
+    // Upstream `selectDestination` closes an open mood: the tab opens Explore's landing page.
+    (Page::Explore(explore::View::Main), "Explore"),
     (Page::Library, "Library"),
 ];
 
 /// The tab a page is reached from, lit while it shows; `None` for pages outside the tabs.
 fn owning_tab(page: &Page) -> Option<Page> {
     match page {
-        Page::Home | Page::Explore | Page::Library => Some(page.clone()),
+        Page::Home | Page::Library => Some(page.clone()),
+        Page::Explore(_) => Some(Page::Explore(explore::View::Main)),
         Page::History | Page::Downloads | Page::Local | Page::Playlist(_) | Page::Stats => {
             Some(Page::Library)
         }
-        Page::Search
-        | Page::Collection
+        Page::Search(_)
+        | Page::Collection(_)
         | Page::Artist(_)
         | Page::ArtistGrid(_)
         | Page::Settings => None,
@@ -248,6 +269,8 @@ pub struct YTDugem {
     loading: bool,
     page: Page,
     nav: Vec<Page>,
+    /// Snapshots of pages in `nav`, restored by Back.
+    kept: Vec<(Page, Shown)>,
     query: String,
     submitted_query: String,
     results: Vec<Track>,
@@ -271,8 +294,8 @@ pub struct YTDugem {
     artists: artist::Artists,
     collection: Option<Collection>,
     collection_request: u64,
-    /// The card a collection page was opened from, for Retry.
-    collection_item: Option<ShelfItem>,
+    /// The page `collection` holds or is loading.
+    collection_key: Option<CollectionKey>,
     /// Why the collection page could not load; shown in place of the spinner.
     collection_error: Option<String>,
     /// The last "Load more tracks" request failed; its button stays for another try.
@@ -613,6 +636,7 @@ impl YTDugem {
             loading: false,
             page: Page::Home,
             nav: vec![],
+            kept: vec![],
             query: String::new(),
             submitted_query: String::new(),
             results: vec![],
@@ -632,7 +656,7 @@ impl YTDugem {
             artists: Default::default(),
             collection: None,
             collection_request: 0,
-            collection_item: None,
+            collection_key: None,
             collection_error: None,
             collection_more_failed: false,
             tx,
@@ -845,10 +869,75 @@ impl YTDugem {
     }
     fn navigate(&mut self, page: Page) {
         if self.page != page {
-            self.nav.push(self.page.clone());
-            self.page = page;
+            self.keep_shown();
+            self.nav.push(std::mem::replace(&mut self.page, page));
         }
         self.expanded = false;
+    }
+    /// Top-bar Back: the previous page, showing what it showed when it was left.
+    fn go_back(&mut self) {
+        let Some(page) = self.nav.pop() else {
+            return;
+        };
+        self.keep_shown();
+        let kept = self.kept.iter().position(|(p, _)| *p == page);
+        let kept = kept.map(|i| self.kept.swap_remove(i).1);
+        match (&page, kept) {
+            (Page::Collection(key), kept) if self.collection_key.as_ref() != Some(key) => {
+                if let Some(Shown::Collection(c)) = kept {
+                    self.collection_request += 1;
+                    self.busy = false;
+                    self.collection = Some(*c);
+                    self.collection_key = Some(key.clone());
+                    self.collection_error = None;
+                    self.collection_more_failed = false;
+                } else {
+                    self.load_collection(key.clone());
+                }
+            }
+            (Page::Search(q), kept) if *q != self.submitted_query => {
+                self.query = q.clone();
+                if let Some(Shown::Search {
+                    results,
+                    artists,
+                    playlists,
+                }) = kept
+                {
+                    self.request += 1;
+                    self.busy = false;
+                    self.submitted_query = q.clone();
+                    self.results = results;
+                    self.artists.results = artists;
+                    self.artists.playlists = playlists;
+                } else {
+                    self.run_search(q.clone());
+                }
+            }
+            _ => {}
+        }
+        self.page = page;
+        let nav = &self.nav;
+        self.kept.retain(|(p, _)| nav.contains(p));
+    }
+    /// Snapshots the open collection or search page as it is left.
+    fn keep_shown(&mut self) {
+        let shown = match &self.page {
+            Page::Collection(key) if self.collection_key.as_ref() == Some(key) => self
+                .collection
+                .clone()
+                .map(|c| Shown::Collection(Box::new(c))),
+            Page::Search(q) if *q == self.submitted_query && !self.busy => Some(Shown::Search {
+                results: self.results.clone(),
+                artists: self.artists.results.clone(),
+                playlists: self.artists.playlists.clone(),
+            }),
+            _ => None,
+        };
+        if let Some(shown) = shown {
+            let page = self.page.clone();
+            self.kept.retain(|(p, _)| *p != page);
+            self.kept.push((page, shown));
+        }
     }
     fn report(&mut self, r: anyhow::Result<()>) {
         if let Err(e) = r {
@@ -911,19 +1000,22 @@ impl YTDugem {
         }
     }
     fn search(&mut self) {
-        if self.query.trim().is_empty() {
-            self.navigate(Page::Search);
+        let q = self.query.trim().to_owned();
+        if q.is_empty() {
+            self.navigate(Page::Search(self.submitted_query.clone()));
             return;
         }
+        store::remember_search(&mut self.library.recent_searches, &q);
+        self.save();
+        self.navigate(Page::Search(q.clone()));
+        self.run_search(q);
+    }
+    fn run_search(&mut self, q: String) {
         self.request += 1;
         let id = self.request;
         self.busy = true;
         self.results.clear();
-        self.submitted_query = self.query.trim().into();
-        store::remember_search(&mut self.library.recent_searches, &self.submitted_query);
-        self.save();
-        self.navigate(Page::Search);
-        let q = self.submitted_query.clone();
+        self.submitted_query = q.clone();
         self.search_artists(id, q.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -937,40 +1029,43 @@ impl YTDugem {
             if let Some(id) = item.browse_id {
                 self.open_artist(id);
             }
-        } else if let Some(id) = item.browse_id.clone() {
-            self.collection_request += 1;
-            let request = self.collection_request;
-            self.busy = true;
-            self.collection = None;
-            self.collection_item = Some(item.clone());
-            self.collection_error = None;
-            self.collection_more_failed = false;
-            self.navigate(Page::Collection);
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(Event::Collection(
-                    request,
-                    services::collection(&id, item.params.as_deref()).map_err(err),
-                ));
-            });
+        } else if let Some(browse_id) = item.browse_id {
+            let key = CollectionKey {
+                browse_id,
+                params: item.params,
+            };
+            self.navigate(Page::Collection(key.clone()));
+            self.load_collection(key);
         }
+    }
+    fn load_collection(&mut self, key: CollectionKey) {
+        self.collection_request += 1;
+        let request = self.collection_request;
+        self.busy = true;
+        self.collection = None;
+        self.collection_key = Some(key.clone());
+        self.collection_error = None;
+        self.collection_more_failed = false;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::Collection(
+                request,
+                services::collection(&key.browse_id, key.params.as_deref()).map_err(err),
+            ));
+        });
     }
     /// Ctrl+R / F5: fetches the open page again. Pages kept only on this computer have nothing
     /// to fetch.
     fn reload_page(&mut self) {
         match self.page.clone() {
             Page::Home => self.load_home(),
-            Page::Explore => self.explore.reset(),
-            Page::Search if !self.submitted_query.is_empty() => {
-                self.query = self.submitted_query.clone();
+            Page::Explore(_) => self.explore.reset(),
+            Page::Search(q) if !q.is_empty() => {
+                self.query = q;
                 self.search();
             }
             Page::Library => self.load_account_playlists(),
-            Page::Collection => {
-                if let Some(item) = self.collection_item.clone() {
-                    self.open_item(item);
-                }
-            }
+            Page::Collection(key) => self.load_collection(key),
             Page::Artist(id) => self.load_artist(id),
             Page::ArtistGrid(target) => self.reload_grid(target),
             _ => {}
@@ -1423,8 +1518,10 @@ impl YTDugem {
         self.explore.reset();
         self.artists.reset();
         self.collection = None;
+        self.collection_key = None;
         self.collection_error = None;
         self.collection_more_failed = false;
+        self.kept.clear();
         self.lyrics.clear();
         self.lyrics_provider.clear();
         self.lyrics_message.clear();
@@ -1875,6 +1972,9 @@ impl YTDugem {
             self.playlist_error.clear();
         }
         let open = self.collection.as_ref().and_then(|c| c.playlist_id.clone());
+        // A playlist left for another page reloads on Back instead of showing the old copy.
+        self.kept
+            .retain(|(_, shown)| !matches!(shown, Shown::Collection(_)));
         match edit {
             PlaylistEdit::Created { title, seeded } => {
                 self.toast_success(if seeded {
@@ -1886,6 +1986,9 @@ impl YTDugem {
             }
             PlaylistEdit::Deleted { id } => {
                 self.toast_success("Playlist deleted");
+                let gone = format!("VL{id}");
+                self.nav
+                    .retain(|p| !matches!(p, Page::Collection(k) if k.browse_id == gone));
                 if open.as_deref() == Some(id.as_str()) {
                     self.collection = None;
                     self.page = Page::Library;
@@ -2123,7 +2226,7 @@ impl YTDugem {
         let owned = self
             .collection
             .as_ref()
-            .filter(|c| self.page == Page::Collection && c.editable)
+            .filter(|c| matches!(self.page, Page::Collection(_)) && c.editable)
             .and_then(|c| {
                 let position = c.tracks.iter().position(|t| t.id == track.id)?;
                 let has_next = position + 1 < c.tracks.len() || c.continuation.is_some();
@@ -4946,9 +5049,7 @@ impl YTDugem {
                     .inner
                     .clicked()
                 {
-                    if let Some(p) = self.nav.pop() {
-                        self.page = p;
-                    }
+                    self.go_back();
                 }
                 let (logo, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
                 widgets::app_icon(ui, logo);
@@ -4957,11 +5058,6 @@ impl YTDugem {
                 let current = owning_tab(&self.page);
                 for (page, label) in TABS {
                     if tab_pill(ui, label, current.as_ref() == Some(&page)).clicked() {
-                        // Upstream `selectDestination` closes an open mood: Explore opens on
-                        // its landing page.
-                        if page == Page::Explore {
-                            self.explore.view = explore::View::Main;
-                        }
                         self.navigate(page);
                     }
                 }
@@ -5604,8 +5700,8 @@ impl YTDugem {
             ui.label("Could not load this page. Check your connection or account.");
             ui.label(RichText::new(e).color(MUTED));
             if ui.button("Retry").clicked() {
-                if let Some(item) = self.collection_item.clone() {
-                    self.open_item(item);
+                if let Page::Collection(key) = self.page.clone() {
+                    self.load_collection(key);
                 }
             }
         } else {
@@ -5616,11 +5712,11 @@ impl YTDugem {
     fn content(&mut self, ui: &mut egui::Ui) {
         match self.page.clone() {
             Page::Home => self.home_view(ui),
-            Page::Explore => self.explore_view(ui),
-            Page::Collection => self.collection_view(ui),
+            Page::Explore(view) => self.explore_view(ui, view),
+            Page::Collection(_) => self.collection_view(ui),
             Page::Artist(id) => self.artist_view(ui, &id),
             Page::ArtistGrid(target) => self.artist_grid_view(ui, &target),
-            Page::Search => self.search_view(ui),
+            Page::Search(_) => self.search_view(ui),
             Page::Library => {
                 ui.label(heading("Your library", 26.0));
                 ui.add_space(10.0);
@@ -6424,8 +6520,8 @@ impl YTDugem {
             if i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter) && play && !blocked {
                 let tracks = match self.page {
                     Page::Local => self.library.local.clone(),
-                    Page::Search => self.results.clone(),
-                    Page::Collection => self
+                    Page::Search(_) => self.results.clone(),
+                    Page::Collection(_) => self
                         .collection
                         .as_ref()
                         .map(|c| c.tracks.clone())
@@ -6539,7 +6635,7 @@ impl YTDugem {
                 // One scroll position per page: opening Settings from a scrolled Home page
                 // used to land halfway down it.
                 let scrolled = egui::ScrollArea::vertical()
-                    .id_salt(("page", self.page.clone(), self.explore_scroll_key()))
+                    .id_salt(("page", self.page.clone()))
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         // Centred, at most CONTENT_WIDTH wide.

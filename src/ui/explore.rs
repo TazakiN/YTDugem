@@ -31,9 +31,9 @@ pub(super) enum Loadable<T> {
     Failed(String),
 }
 
-/// Which Explore page is open. Like upstream's `selectedMoodGenre`, it lives on the Explore
-/// page itself, so returning from an opened album lands back on it.
-#[derive(Clone, Default, PartialEq)]
+/// Which Explore page is open. It is part of `Page::Explore`, so Back returns to the Explore
+/// page an album was opened from.
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub(super) enum View {
     #[default]
     Main,
@@ -54,7 +54,6 @@ pub(super) enum Feed {
 
 #[derive(Default)]
 pub(super) struct Explore {
-    pub(super) view: View,
     /// Bumped on refresh and account change; answers to older requests are dropped.
     pub(super) request: u64,
     /// Bumped on every category opened, so a slow answer for another category is dropped.
@@ -63,19 +62,19 @@ pub(super) struct Explore {
     new_releases: Loadable<Vec<HomeShelf>>,
     charts: Loadable<Vec<HomeShelf>>,
     category: Loadable<Vec<HomeShelf>>,
+    /// The category `category` holds or is loading, by `MoodGenre::key`.
+    category_of: String,
     moods: Loadable<Vec<MoodGenreSection>>,
     /// Stops the artwork workers of a superseded request.
     artwork_stop: Arc<AtomicBool>,
 }
 
 impl Explore {
-    /// Forgets everything fetched (keeping the open page), so it reloads when next shown.
+    /// Forgets everything fetched, so it reloads when next shown.
     pub(super) fn reset(&mut self) {
         self.artwork_stop.store(true, Ordering::Relaxed);
         services::forget_mood_genre_shelves();
-        let view = std::mem::take(&mut self.view);
         *self = Explore {
-            view,
             request: self.request + 1,
             category_request: self.category_request + 1,
             ..Default::default()
@@ -86,6 +85,14 @@ impl Explore {
             self.category_request
         } else {
             self.request
+        }
+    }
+    /// Points the category slot at `mood`, dropping another category's shelves and answers.
+    fn show_category(&mut self, mood: &MoodGenre) {
+        if self.category_of != mood.key() {
+            self.category_request += 1;
+            self.category = Loadable::Idle;
+            self.category_of = mood.key();
         }
     }
     fn slot(&mut self, feed: Feed) -> &mut Loadable<Vec<HomeShelf>> {
@@ -124,21 +131,8 @@ fn empty_message(feed: Feed) -> &'static str {
 }
 
 impl YTDugem {
-    /// Keeps one scroll position per Explore page, as the other pages have.
-    pub(super) fn explore_scroll_key(&self) -> String {
-        if self.page != Page::Explore {
-            return String::new();
-        }
-        match &self.explore.view {
-            View::Main => "main".into(),
-            View::NewReleases => "new".into(),
-            View::Charts => "charts".into(),
-            View::Moods => "moods".into(),
-            View::Category(mood) => mood.key(),
-        }
-    }
-    fn load_explore_shelves(&mut self, feed: Feed) {
-        let mood = match &self.explore.view {
+    fn load_explore_shelves(&mut self, feed: Feed, view: &View) {
+        let mood = match view {
             View::Category(mood) => Some(mood.clone()),
             _ => None,
         };
@@ -220,13 +214,13 @@ impl YTDugem {
         }
     }
     fn open_mood(&mut self, mood: MoodGenre) {
-        self.explore.category_request += 1;
-        self.explore.category = Loadable::Idle;
-        self.explore.view = View::Category(mood);
+        self.navigate(Page::Explore(View::Category(mood)));
     }
 
-    pub(super) fn explore_view(&mut self, ui: &mut egui::Ui) {
-        let view = self.explore.view.clone();
+    pub(super) fn explore_view(&mut self, ui: &mut egui::Ui, view: View) {
+        if let View::Category(mood) = &view {
+            self.explore.show_category(mood);
+        }
         // Fetch on first visit only; results stay cached until Refresh or an account change.
         let feed = match &view {
             View::Main => Some(Feed::Explore),
@@ -237,7 +231,7 @@ impl YTDugem {
         };
         if let Some(feed) = feed {
             if matches!(self.explore.slot(feed), Loadable::Idle) {
-                self.load_explore_shelves(feed);
+                self.load_explore_shelves(feed, &view);
             }
         }
         if matches!(view, View::Main | View::Moods) && matches!(self.explore.moods, Loadable::Idle)
@@ -286,7 +280,7 @@ impl YTDugem {
                 (Icon::Smiley, "Moods & genres", View::Moods),
             ] {
                 if page_button(ui, icon, label, width).clicked() {
-                    self.explore.view = view;
+                    self.navigate(Page::Explore(view));
                 }
             }
             if icon_action(ui, true, Icon::Refresh, "Refresh Explore").clicked() {
@@ -301,7 +295,7 @@ impl YTDugem {
                 if matches!(self.explore.moods, Loadable::Ready(_))
                     && ui.button("See all").clicked()
                 {
-                    self.explore.view = View::Moods;
+                    self.navigate(Page::Explore(View::Moods));
                 }
             });
         });
@@ -319,7 +313,7 @@ impl YTDugem {
     fn explore_header(&mut self, ui: &mut egui::Ui, title: &str) {
         ui.horizontal(|ui| {
             if icon_action(ui, true, Icon::Back, "Back to Explore").clicked() {
-                self.explore.view = View::Main;
+                self.navigate(Page::Explore(View::Main));
             }
             ui.label(heading(title, 26.0));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -609,6 +603,20 @@ mod tests {
     }
 
     #[test]
+    fn another_category_drops_the_shown_shelves() {
+        let mut explore = Explore::default();
+        let (chill, focus) = (mood("Chill", Some("a")), mood("Focus", Some("b")));
+        explore.show_category(&chill);
+        explore.shelves_loaded(Feed::Category, Ok(vec![HomeShelf::default()]));
+        explore.show_category(&chill);
+        assert!(matches!(explore.category, Loadable::Ready(_)));
+        let chill_request = explore.request_for(Feed::Category);
+        explore.show_category(&focus);
+        assert!(matches!(explore.category, Loadable::Idle));
+        assert!(explore.request_for(Feed::Category) > chill_request);
+    }
+
+    #[test]
     fn stale_or_empty_answers_do_not_land() {
         let mut explore = Explore::default();
         explore.shelves_loaded(Feed::Category, Ok(vec![]));
@@ -618,11 +626,9 @@ mod tests {
         explore.shelves_loaded(Feed::Charts, Err("offline".into()));
         assert!(matches!(&explore.charts, Loadable::Failed(m) if m == "offline"));
         let before = explore.request_for(Feed::Explore);
-        explore.view = View::Moods;
         explore.reset();
         assert!(explore.request_for(Feed::Explore) > before);
         assert!(matches!(explore.charts, Loadable::Idle));
-        assert!(explore.view == View::Moods, "Refresh keeps the open page");
         explore.moods = Loadable::Ready(vec![MoodGenreSection {
             title: "Moods".into(),
             items: vec![mood("Chill", Some("a"))],
