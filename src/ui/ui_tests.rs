@@ -590,3 +590,39 @@ fn a_long_error_toast_closes_from_its_cross() {
     h.run_steps(60);
     assert!(h.state().toasts.is_empty());
 }
+
+fn signed_in() -> Harness<'static, YTDugem> {
+    let mut app = app();
+    app.account = Some(Account {
+        name: "Sunny".into(),
+        ..Default::default()
+    });
+    // Already loaded, so drawing starts no network fetch.
+    app.account_playlists = Some(vec![]);
+    harness(app, 1440.0, 900.0)
+}
+
+#[test]
+fn sign_out_asks_first_and_cancel_keeps_the_account() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = signed_in();
+    h.state_mut().confirm_sign_out = true;
+    h.run_steps(2);
+    assert!(h.state().account.is_some(), "nothing is deleted yet");
+    h.get_by_label_contains("Sign out of Sunny?");
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+    assert!(!h.state().confirm_sign_out);
+    assert!(h.state().account.is_some());
+}
+
+#[test]
+fn escape_closes_the_sign_out_question() {
+    let mut h = signed_in();
+    h.state_mut().confirm_sign_out = true;
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().confirm_sign_out);
+    assert!(h.state().account.is_some());
+}

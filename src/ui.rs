@@ -354,6 +354,8 @@ pub struct YTDugem {
     tray: Option<crate::tray::Tray>,
     #[cfg(windows)]
     hwnd: Option<isize>,
+    /// Sign out was chosen and waits for its confirmation.
+    confirm_sign_out: bool,
     /// Set by Quit (Ctrl+Q, the tray): a close that must not be turned into hide-to-tray.
     quitting: bool,
     /// `--screenshot FILE`: save the window after `SCREENSHOT_FRAMES` frames, then exit.
@@ -698,6 +700,7 @@ impl YTDugem {
             tray: None,
             #[cfg(windows)]
             hwnd: None,
+            confirm_sign_out: false,
             quitting: false,
             screenshot: None,
             screenshot_requested: false,
@@ -840,6 +843,7 @@ impl YTDugem {
             || self.playlist_dialog.is_some()
             || self.delete_download.is_some()
             || self.stats.confirm_clear
+            || self.confirm_sign_out
             || self.playlist_files.export.is_some()
             || (self.updates.available.is_some() && self.updates.prompt)
     }
@@ -3871,6 +3875,46 @@ impl YTDugem {
             Err(e) => self.toast_error(format!("Sign out failed: {e:#}")),
         }
     }
+    /// Signing out deletes the saved session, and signing back in takes the browser again, so
+    /// Sign out asks first.
+    fn sign_out_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_sign_out {
+            return;
+        }
+        if self.account.is_none() {
+            self.confirm_sign_out = false;
+            return;
+        }
+        let name = self.account.as_ref().map_or("", |a| a.name.as_str());
+        let text = format!(
+            "Sign out of {}? The saved sign-in is deleted from this computer, and you will need to sign in with your browser again.",
+            if name.is_empty() { "YouTube Music" } else { name }
+        );
+        let (mut close, mut confirmed) = (false, false);
+        egui::Window::new("Sign out")
+            .collapsible(false)
+            .resizable(false)
+            .frame(widgets::dialog_card())
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.label(text);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    confirmed = widgets::action(ui, widgets::Action::Danger, "Sign out").clicked();
+                    close = widgets::action(ui, widgets::Action::Ghost, "Cancel").clicked();
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        if confirmed || close {
+            self.confirm_sign_out = false;
+        }
+        if confirmed {
+            self.sign_out();
+        }
+    }
     /// Shows a short result as a toast, as egui-notify draws it: green, blue, yellow or red.
     fn toast_success(&mut self, text: impl Into<String>) {
         self.queue_toast(ToastLevel::Success, text.into(), false);
@@ -3996,7 +4040,7 @@ impl YTDugem {
             match action {
                 AccountAction::SwitchDialog => self.switch_account = true,
                 AccountAction::Settings => self.navigate(Page::Settings),
-                AccountAction::SignOut => self.sign_out(),
+                AccountAction::SignOut => self.confirm_sign_out = true,
                 AccountAction::SignIn => self.open_sign_in(),
             }
         }
@@ -6500,6 +6544,7 @@ impl YTDugem {
         self.playlist_dialog(ctx);
         self.download_delete_dialog(ctx);
         self.stats_clear_dialog(ctx);
+        self.sign_out_dialog(ctx);
         self.playlist_files_step(ctx);
         self.update_dialog(ctx);
         self.screenshot_step(ctx);
