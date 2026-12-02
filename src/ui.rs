@@ -10,6 +10,7 @@ use crate::{
     widgets::{self, Icon},
 };
 use eframe::egui::{self, Align, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
+use egui_notify::ToastLevel;
 use rand::seq::SliceRandom;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -49,8 +50,8 @@ const WHITE: Color32 = Color32::from_rgb(244, 244, 242);
 /// Calls to action and progress in dialogs.
 const ACCENT: Color32 = Color32::from_rgb(178, 208, 158);
 const ERROR: Color32 = Color32::from_rgb(232, 120, 110);
-/// Width of a toast notification; its height follows the text.
-const TOAST_WIDTH: f32 = 340.0;
+/// Width a toast's text wraps at; the toast adds its icon, close cross and padding.
+const TOAST_TEXT_WIDTH: f32 = 280.0;
 /// An error whose text was shown this recently is not shown again; each repeat restarts it.
 const ERROR_REPEAT_QUIET: Duration = Duration::from_secs(60);
 /// At most this many errors stay on screen until clicked; more of them hide on their own.
@@ -280,6 +281,8 @@ pub struct YTDugem {
     rx: Receiver<Event>,
     /// Short results (signed in, downloaded, errors) shown as toasts instead of page text.
     toasts: egui_notify::Toasts,
+    /// Toasts not yet handed to `toasts`; `show_toasts` wraps their text, which needs fonts.
+    toast_queue: Vec<QueuedToast>,
     /// Errors shown recently, by text, and when each last occurred (see `toast_error`).
     recent_errors: Vec<(String, Instant)>,
     importing: bool,
@@ -429,14 +432,30 @@ pub struct YTDugem {
 
 const SCREENSHOT_FRAMES: u32 = 120;
 
+/// A toast waiting for `show_toasts`.
+struct QueuedToast {
+    level: ToastLevel,
+    text: String,
+    stays: bool,
+}
+
+/// `text` laid out as egui-notify lays out a caption, but wrapped at `TOAST_TEXT_WIDTH`;
+/// a word longer than that (a URL) breaks mid-word.
+fn toast_galley(ctx: &egui::Context, text: String) -> std::sync::Arc<egui::Galley> {
+    egui::WidgetText::from(text).into_galley_impl(
+        ctx,
+        ctx.global_style().as_ref(),
+        egui::text::TextWrapping::wrap_at_width(TOAST_TEXT_WIDTH),
+        egui::FontSelection::Default,
+        Align::LEFT,
+    )
+}
+
 impl YTDugem {
     /// A start-up problem found before the window opened stays until closed, like `with_parts`.
     pub fn with_startup_warning(mut self, warning: Option<String>) -> Self {
         if let Some(warning) = warning {
-            self.toasts
-                .warning(warning)
-                .width(TOAST_WIDTH)
-                .duration(None);
+            self.queue_toast(ToastLevel::Warning, warning, true);
         }
         self
     }
@@ -622,6 +641,7 @@ impl YTDugem {
             toasts: egui_notify::Toasts::new()
                 .with_anchor(egui_notify::Anchor::TopRight)
                 .with_margin(Vec2::new(16.0, TOP_BAR_HEIGHT + 14.0)),
+            toast_queue: vec![],
             recent_errors: vec![],
             importing: false,
             downloads: vec![],
@@ -728,10 +748,7 @@ impl YTDugem {
         };
         // A start-up problem (an unreadable library, saving turned off) stays until closed.
         if !message.is_empty() {
-            app.toasts
-                .warning(message)
-                .width(TOAST_WIDTH)
-                .duration(None);
+            app.queue_toast(ToastLevel::Warning, message, true);
         }
         app
     }
@@ -3855,14 +3872,39 @@ impl YTDugem {
         }
     }
     /// Shows a short result as a toast, as egui-notify draws it: green, blue, yellow or red.
-    fn toast_success(&mut self, text: impl Into<egui::WidgetText>) {
-        self.toasts.success(text).width(TOAST_WIDTH);
+    fn toast_success(&mut self, text: impl Into<String>) {
+        self.queue_toast(ToastLevel::Success, text.into(), false);
     }
-    fn toast_info(&mut self, text: impl Into<egui::WidgetText>) {
-        self.toasts.info(text).width(TOAST_WIDTH);
+    fn toast_info(&mut self, text: impl Into<String>) {
+        self.queue_toast(ToastLevel::Info, text.into(), false);
     }
-    fn toast_warning(&mut self, text: impl Into<egui::WidgetText>) {
-        self.toasts.warning(text).width(TOAST_WIDTH);
+    fn toast_warning(&mut self, text: impl Into<String>) {
+        self.queue_toast(ToastLevel::Warning, text.into(), false);
+    }
+    /// A toast that `stays` has no time limit and goes only when its cross is clicked.
+    fn queue_toast(&mut self, level: ToastLevel, text: String, stays: bool) {
+        self.toast_queue.push(QueuedToast { level, text, stays });
+    }
+    /// Hands queued toasts to egui-notify and draws them. It lays a caption out on one
+    /// line and sizes the toast to it, so the text goes in as a galley already wrapped.
+    fn show_toasts(&mut self, ctx: &egui::Context) {
+        for queued in self.toast_queue.drain(..) {
+            let text = toast_galley(ctx, queued.text);
+            let toast = match queued.level {
+                ToastLevel::Success => self.toasts.success(text),
+                ToastLevel::Warning => self.toasts.warning(text),
+                // egui-notify's error icon is the full-width "！", which only CJK fonts have;
+                // without one, egui draws an empty box (or, in tests, panics).
+                ToastLevel::Error => self.toasts.custom(text, "!".into(), ERROR),
+                _ => self.toasts.info(text),
+            };
+            // egui-notify makes errors without a cross, which left a lasting one unclosable.
+            toast.closable(true);
+            if queued.stays {
+                toast.duration(None);
+            }
+        }
+        self.toasts.show(ctx);
     }
     /// Whether an error toast is due for `text` at `now`, and whether it stays until clicked.
     /// A text already shown within `ERROR_REPEAT_QUIET` is skipped (and its quiet time
@@ -3884,10 +3926,7 @@ impl YTDugem {
         let Some(sticky) = self.error_toast_due(&text, Instant::now()) else {
             return;
         };
-        let toast = self.toasts.error(text).width(TOAST_WIDTH);
-        if sticky {
-            toast.duration(None);
-        }
+        self.queue_toast(ToastLevel::Error, text, sticky);
     }
     /// The account's picture in the top bar, which opens a menu of the account, its channels,
     /// the settings and the sign-in (Meiro `accountButton`).
@@ -6464,7 +6503,7 @@ impl YTDugem {
         self.playlist_files_step(ctx);
         self.update_dialog(ctx);
         self.screenshot_step(ctx);
-        self.toasts.show(ctx);
+        self.show_toasts(ctx);
     }
 
     /// The ambient backdrop, the top bar and the page; returns the page's rect, margin included,
@@ -8097,7 +8136,22 @@ mod stale_result_tests {
         }
         assert_eq!(app.recent_errors.len(), 1);
         // `show` never runs here, so `len` counts every toast added.
-        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toast_queue.len(), 1);
+    }
+
+    #[test]
+    fn a_long_toast_wraps_to_the_toast_width() {
+        let ctx = egui::Context::default();
+        let url = "https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof";
+        let mut galley = None;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let text = format!("connection error: peer closed connection: {url}");
+            galley = Some(toast_galley(ui.ctx(), text));
+        });
+        output.textures_delta.clear();
+        let galley = galley.unwrap();
+        assert!(galley.rows.len() > 1);
+        assert!(galley.rect.width() <= TOAST_TEXT_WIDTH);
     }
 
     #[test]
@@ -8134,7 +8188,7 @@ mod stale_result_tests {
         deliver(&mut app, Event::Collection(1, Err("offline".into())));
         assert_eq!(app.collection_error, Some("offline".into()));
         assert!(!app.busy);
-        assert!(app.toasts.is_empty());
+        assert!(app.toast_queue.is_empty());
     }
 
     #[test]
@@ -8241,6 +8295,6 @@ mod stale_result_tests {
         assert_eq!(app.translation_request, 6);
         assert!(!app.translating);
         deliver(&mut app, Event::Translated(5, Err("late".into())));
-        assert!(app.toasts.is_empty());
+        assert!(app.toast_queue.is_empty());
     }
 }
