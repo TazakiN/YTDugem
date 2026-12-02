@@ -590,3 +590,68 @@ fn a_long_error_toast_closes_from_its_cross() {
     h.run_steps(60);
     assert!(h.state().toasts.is_empty());
 }
+
+fn wheel(h: &mut Harness<'_, YTDugem>, notches: f32) {
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::Vec2::new(0.0, notches),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+}
+
+#[test]
+fn the_wheel_over_the_volume_button_changes_the_volume() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.library.volume = 40.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Volume 40").hover();
+    h.run();
+    wheel(&mut h, 2.0);
+    assert_eq!(h.state().library.volume, 50.0);
+    wheel(&mut h, -20.0);
+    assert_eq!(h.state().library.volume, 0.0, "stops at silence");
+}
+
+#[test]
+fn the_wheel_elsewhere_leaves_the_volume() {
+    let mut app = app();
+    app.library.volume = 40.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.hover_at(egui::Pos2::new(700.0, 400.0));
+    h.run();
+    wheel(&mut h, 2.0);
+    assert_eq!(h.state().library.volume, 40.0);
+}
+
+#[test]
+fn m_mutes_and_unmutes() {
+    let mut app = app();
+    app.library.volume = 70.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.key_press(egui::Key::M);
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 0.0);
+    h.key_press(egui::Key::M);
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 70.0);
+}
+
+#[test]
+fn the_volume_popup_has_a_mute_button() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.library.volume = 70.0;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.get_by_label("Volume 70").click();
+    h.run_steps(2);
+    h.get_by_label("Mute (M)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 0.0);
+    h.get_by_label("Unmute (M)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().library.volume, 70.0);
+}
