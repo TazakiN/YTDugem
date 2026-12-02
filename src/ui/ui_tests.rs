@@ -869,3 +869,45 @@ fn escape_closes_the_sign_out_question() {
     assert!(!h.state().confirm_sign_out);
     assert!(h.state().account.is_some());
 }
+
+fn lyrics_pane() -> Harness<'static, YTDugem> {
+    let mut app = app();
+    app.current = Some(track(0));
+    app.lyrics = (0..40)
+        .map(|i| LyricLine {
+            time: 5.0 * i as f64 + 1.0,
+            text: format!("Line {i}"),
+            words: vec![],
+            background: None,
+        })
+        .collect();
+    app.status.position = 100.0;
+    app.expanded = true;
+    app.tab = PlayerPane::Lyrics;
+    let mut h = harness(app, 1440.0, 900.0);
+    h.run_steps(30);
+    h
+}
+
+#[test]
+fn scrolling_the_lyrics_pauses_following_the_song() {
+    let mut h = lyrics_pane();
+    assert!(h.state().lyrics_scrolled_at.is_none());
+    h.hover_at(egui::Pos2::new(1000.0, 400.0));
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::Vec2::new(0.0, -3.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+    assert!(h.state().lyrics_scrolled_at.is_some());
+    // Five seconds later the song is followed again, from the line being sung.
+    h.state_mut().lyrics_scrolled_at = Some(Instant::now() - Duration::from_secs(6));
+    h.hover_at(egui::Pos2::new(10.0, 10.0));
+    h.run_steps(2);
+    assert!(h.state().lyrics_scrolled_at.is_none());
+    assert!(h.state().active_lyric.is_some());
+}

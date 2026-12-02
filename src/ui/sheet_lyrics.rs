@@ -609,6 +609,23 @@ impl YTDugem {
             // The row the falloff is measured from: the latest one reached, if any.
             let focus = synced.then(|| focus_row(&rows, &lines, position)).flatten();
             let gap_id = egui::Id::unique("lyrics-gap-scrolled");
+            // Scrolling or dragging the lyrics by hand stops them following the song for a
+            // while, as upstream; then the sung line is centred again.
+            let by_hand =
+                ctx.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.is_decidedly_dragging());
+            if by_hand && panel.rect_contains_pointer(sheet) {
+                self.lyrics_scrolled_at = Some(Instant::now());
+            }
+            let follow = match self.lyrics_scrolled_at {
+                Some(at) if at.elapsed() < LYRICS_FOLLOW_PAUSE => false,
+                Some(_) => {
+                    self.lyrics_scrolled_at = None;
+                    self.active_lyric = None;
+                    ctx.data_mut(|d| d.remove::<usize>(gap_id));
+                    true
+                }
+                None => true,
+            };
             let scrolled_gap = ctx.data(|d| d.get_temp::<usize>(gap_id));
             egui::ScrollArea::vertical()
                 .id_salt("sheet-lyrics")
@@ -659,9 +676,7 @@ impl YTDugem {
                                     active_gap = Some(ri);
                                     animating = true;
                                     // While it opens its centre keeps moving, so keep centring.
-                                    if self.follow_lyrics
-                                        && (scrolled_gap != Some(ri) || swell < 0.999)
-                                    {
+                                    if follow && (scrolled_gap != Some(ri) || swell < 0.999) {
                                         hit.scroll_to_me(Some(Align::Center));
                                     }
                                 }
@@ -757,10 +772,7 @@ impl YTDugem {
                         }
                         // A backing line folding away above the sung line pulls it up with it,
                         // so keep centring while one moves (upstream waits for the scroll instead).
-                        if active
-                            && self.follow_lyrics
-                            && (self.active_lyric != Some(i) || backing_moving)
-                        {
+                        if active && follow && (self.active_lyric != Some(i) || backing_moving) {
                             hit.scroll_to_me(Some(Align::Center));
                         }
                         u.add_space(8.0);
@@ -772,6 +784,10 @@ impl YTDugem {
                 ctx.request_repaint();
             }
             self.active_lyric = active_idx;
+            if seek_to.is_some() {
+                // Choosing a line is a reason to follow the song again at once.
+                self.lyrics_scrolled_at = None;
+            }
             let playing = self.player.is_active() && !self.loading;
             if let Some(time) = seek_to.and_then(|t| line_seek(synced, playing, t)) {
                 let result = self.player.seek(time);
@@ -984,6 +1000,8 @@ const FALLOFF_ALPHA: [f32; 5] = [1.0, 0.8, 0.7, 0.58, 0.46];
 const FALLOFF_BLUR: [f32; 5] = [0.0, 1.2, 1.2, 2.0, 2.85];
 /// Upstream `LYRIC_SETTLE_MS`.
 const LYRIC_SETTLE: f32 = 0.4;
+/// How long the lyrics stop following the song after they are scrolled by hand.
+const LYRICS_FOLLOW_PAUSE: Duration = Duration::from_secs(5);
 /// How bright words not sung yet are: a line lights up only as the song reaches it.
 pub(super) const UNSUNG_ALPHA: f32 = 0.45;
 /// Upstream `WIPE_FEATHER` (30 dp), scaled for our slightly smaller 30 pt font.
