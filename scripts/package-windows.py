@@ -136,6 +136,9 @@ def main():
         raise RuntimeError("Build the Windows release executable first")
     CACHE.mkdir(parents=True, exist_ok=True)
     TOOLS.mkdir(parents=True, exist_ok=True)
+    third_party = DIST / "third-party"
+    if third_party.exists():
+        shutil.rmtree(third_party)
     tools = load_tools()
     manifest = {}
     # The files in tools each tool provides.

@@ -71,18 +71,21 @@ pub fn missing() -> Vec<String> {
     }
 }
 
+/// A tool is already installed when its executables exist and came from the pinned archive.
+fn is_installed(tools: &Path, installed: &BTreeMap<String, Source>, name: &str, pin: &Pin) -> bool {
+    installed.get(name).map(|s| &s.sha256) == Some(&pin.sha256)
+        && executables(name)
+            .iter()
+            .all(|file| tools.join(file).is_file())
+}
+
 /// A tool is missing when one of its files is, or it came from another archive than the pinned
 /// one.
 fn missing_in(tools: &Path) -> Vec<String> {
     let installed = read_installed(tools);
     pins()
         .into_iter()
-        .filter(|(name, pin)| {
-            installed.get(name).map(|s| &s.sha256) != Some(&pin.sha256)
-                || executables(name)
-                    .iter()
-                    .any(|file| !tools.join(file).is_file())
-        })
+        .filter(|(name, pin)| !is_installed(tools, &installed, name, pin))
         .map(|(name, _)| name)
         .collect()
 }
@@ -118,16 +121,29 @@ fn install_in(
     mut download: impl FnMut(&str, &Path, &str, &mut dyn FnMut(u64, Option<u64>)) -> Result<()>,
 ) -> Result<()> {
     let pins = pins();
+    let installed = read_installed(tools);
+    let pending: Vec<(&String, &Pin)> = names
+        .iter()
+        .map(|name| {
+            let pin = pins
+                .get(name)
+                .with_context(|| format!("No such tool: {name}"))?;
+            Ok((name, pin))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(name, pin)| !is_installed(tools, &installed, name, pin))
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
     let staging = tools.parent().unwrap_or(tools).join(STAGING);
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging)
         .and_then(|()| fs::create_dir_all(tools))
         .with_context(|| format!("Cannot write to {}", tools.display()))?;
-    let count = names.len().max(1) as f32;
-    for (i, name) in names.iter().enumerate() {
-        let pin = pins
-            .get(name)
-            .with_context(|| format!("No such tool: {name}"))?;
+    let count = pending.len() as f32;
+    for (i, (name, pin)) in pending.into_iter().enumerate() {
         let (url, archive) = (pin.url(), staging.join(&pin.asset));
         download(&url, &archive, &pin.sha256, &mut |done, total| {
             let share = total.map_or(0.0, |t| done as f32 / t as f32);
@@ -335,6 +351,50 @@ mod tests {
         assert!(result.is_err());
         assert!(read_installed(&tools).is_empty());
         assert!(!tools.join("yt-dlp.exe").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retry_skips_tools_already_installed() {
+        let root = scratch("tools-retry");
+        let tools = root.join("tools");
+        let first = install_in(
+            &tools,
+            &["yt-dlp".into(), "deno".into()],
+            |_| (),
+            |url, path, _, _| {
+                if url == pins()["yt-dlp"].url() {
+                    fs::write(path, "yt-dlp")?;
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("offline"))
+                }
+            },
+        );
+        assert!(first.is_err());
+        assert!(tools.join("yt-dlp.exe").is_file());
+        assert!(read_installed(&tools).contains_key("yt-dlp"));
+
+        let mut retried_urls = vec![];
+        let second = install_in(
+            &tools,
+            &["yt-dlp".into(), "deno".into()],
+            |_| (),
+            |url, _, _, _| {
+                retried_urls.push(url.to_owned());
+                Err(anyhow::anyhow!("still offline"))
+            },
+        );
+        assert!(second.is_err());
+        assert_eq!(retried_urls, [pins()["deno"].url()]);
+
+        let already = install_in(
+            &tools,
+            &["yt-dlp".into()],
+            |_| (),
+            |_, _, _, _| panic!("should not re-download"),
+        );
+        assert!(already.is_ok());
         let _ = fs::remove_dir_all(&root);
     }
 }

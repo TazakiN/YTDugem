@@ -904,6 +904,7 @@ impl YTDugem {
             || self.confirm_sign_out
             || self.playlist_files.export.is_some()
             || (self.updates.available.is_some() && self.updates.prompt)
+            || !self.tool_setup.missing.is_empty()
     }
     fn navigate(&mut self, page: Page) {
         if self.page != page {

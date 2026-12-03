@@ -61,7 +61,7 @@ If the workflow fails, fix the problem on `main`, delete the tag (`git push orig
 
 ## Runtime tool updates
 
-Releases do not carry mpv, FFmpeg, yt-dlp or Deno. On Windows the app downloads them on first
+The installer and standard portable ZIP do not carry mpv, FFmpeg, yt-dlp or Deno (only the full ZIP bundles them for offline use). On Windows the app downloads them on first
 start, from each project's own GitHub release, at the versions pinned in
 `scripts/runtime-tools.json` (built into the app) and checked against their SHA-256
 (`src/tools.rs`). It records the archive each came from in `runtime-sources.json` beside the
