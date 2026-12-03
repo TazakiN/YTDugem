@@ -41,7 +41,7 @@ fn client() -> Result<reqwest::blocking::Client> {
 
 /// The `music_offtopic` segments of `video_id`; an empty list when it has none.
 pub fn fetch(video_id: &str) -> Result<Vec<Segment>> {
-    if !super::valid_video_id(video_id) {
+    if !super::is_video_id(video_id) {
         bail!("Not a YouTube video ID: {video_id}");
     }
     let response = client()?
@@ -51,7 +51,10 @@ pub fn fetch(video_id: &str) -> Result<Vec<Segment>> {
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(vec![]);
     }
-    let body: Value = response.error_for_status()?.json()?;
+    let body: Value = serde_json::from_str(&super::read_bounded(
+        response.error_for_status()?,
+        super::SMALL_RESPONSE_LIMIT,
+    )?)?;
     Ok(parse(&body, video_id))
 }
 
@@ -132,6 +135,10 @@ impl Skipper {
         if self.is_for(key) {
             self.skipped = vec![false; segments.len()];
             self.segments = segments;
+            // `check` kept advancing `last` while the lookup was in flight; start from 0 so an
+            // intro at 0:00 is still caught. `segment_to_skip` ignores a segment playback has
+            // already left, and a jump larger than MAX_STEP counts as a seek.
+            self.last = 0.0;
         }
     }
     /// The position to seek to when `key` just played into a segment, once per segment.
@@ -250,6 +257,40 @@ mod tests {
         assert_eq!(k.check("b", 100.1), None);
         k.rearm();
         assert_eq!(k.check("a", 0.1), Some(14.0));
+    }
+
+    #[test]
+    fn late_segments_still_skip_an_intro_at_zero() {
+        let intro = vec![Segment {
+            start: 0.0,
+            end: 14.25,
+        }];
+        let mut k = Skipper::default();
+        k.expect("a");
+        assert_eq!(k.check("a", 0.1), None);
+        assert_eq!(k.check("a", 0.3), None);
+        k.set("a", intro);
+        assert_eq!(k.check("a", 0.3), Some(14.25));
+        assert_eq!(k.check("a", 14.3), None);
+    }
+
+    #[test]
+    fn late_segments_never_jump_back_over_a_passed_segment() {
+        let mut k = Skipper::default();
+        k.expect("a");
+        assert_eq!(k.check("a", 0.5), None);
+        k.set(
+            "a",
+            vec![Segment {
+                start: 0.0,
+                end: 0.2,
+            }],
+        );
+        assert_eq!(k.check("a", 0.6), None);
+        // Segments that arrive far into the song are not mistaken for a natural crossing.
+        k.set("a", segments());
+        assert_eq!(k.check("a", 60.0), None);
+        assert_eq!(k.check("a", 60.1), None);
     }
 
     #[test]

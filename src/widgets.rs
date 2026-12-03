@@ -1,25 +1,18 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Response, Sense, Vec2};
 use std::sync::Arc;
 
-#[allow(dead_code)] // New variants are wired up by later UI work.
 #[derive(Clone, Copy)]
 pub enum Icon {
     Logo,
-    Home,
-    Compass,
-    Library,
     Search,
     History,
     Download,
     Settings,
     Play,
     Pause,
-    Next,
-    Previous,
     Shuffle,
     Repeat,
     RepeatOnce,
-    Queue,
     Lyrics,
     Volume,
     Headphones,
@@ -236,21 +229,15 @@ fn glyph(icon: Icon) -> (&'static str, bool) {
     use egui_phosphor::{fill, regular};
     match icon {
         Icon::Logo => (regular::MUSIC_NOTES, false),
-        Icon::Home => (regular::HOUSE, false),
-        Icon::Compass => (regular::COMPASS, false),
-        Icon::Library => (regular::BOOKS, false),
         Icon::Search => (regular::MAGNIFYING_GLASS, false),
         Icon::History => (regular::CLOCK_COUNTER_CLOCKWISE, false),
         Icon::Download => (regular::DOWNLOAD_SIMPLE, false),
         Icon::Settings => (regular::GEAR, false),
         Icon::Play => (fill::PLAY, true),
         Icon::Pause => (fill::PAUSE, true),
-        Icon::Next => (fill::SKIP_FORWARD, true),
-        Icon::Previous => (fill::SKIP_BACK, true),
         Icon::Shuffle => (regular::SHUFFLE, false),
         Icon::Repeat => (regular::REPEAT, false),
         Icon::RepeatOnce => (regular::REPEAT_ONCE, false),
-        Icon::Queue => (regular::QUEUE, false),
         Icon::Lyrics => (regular::MICROPHONE_STAGE, false),
         Icon::Volume => (regular::SPEAKER_HIGH, false),
         Icon::Headphones => (regular::HEADPHONES, false),
@@ -442,7 +429,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_fonts(fonts);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            for icon in [Icon::Play, Icon::Home, Icon::Broom, Icon::Description] {
+            for icon in [Icon::Play, Icon::Search, Icon::Broom, Icon::Description] {
                 let (text, fill) = glyph(icon);
                 let galley = ui.painter().layout_no_wrap(
                     text.into(),

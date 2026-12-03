@@ -32,10 +32,6 @@ struct RowEvents {
     drag_stopped: bool,
 }
 
-fn bold(size: f32) -> FontId {
-    FontId::new(size, egui::FontFamily::Name("bold".into()))
-}
-
 impl YTDugem {
     pub(super) fn queue_pane(&mut self, ui: &mut egui::Ui, rect: Rect) {
         fit_text(
@@ -121,8 +117,12 @@ impl YTDugem {
         let mut rects = Vec::new();
         let mut dragging = None;
         let mut dropped = None;
-        for i in 0..self.library.queue.len() {
-            let t = self.library.queue[i].clone();
+        let shown = self.library.queue.len();
+        for i in 0..shown {
+            // A row's menu ("Start radio", "Play next") can change the queue mid-loop.
+            let Some(t) = self.library.queue.get(i).cloned() else {
+                break;
+            };
             u.push_id(("queue", i), |u| {
                 let e = self.queue_row(u, &t, Some(i), width);
                 centers.push(e.rect.center().y);
@@ -139,6 +139,10 @@ impl YTDugem {
                     dropped = Some(i);
                 }
             });
+        }
+        if self.library.queue.len() != shown {
+            // The indices gathered above no longer point at the rows they were taken from.
+            return;
         }
         // Reorder: an insertion line follows the pointer while a handle is held.
         if let (Some(from), Some(pos)) = (

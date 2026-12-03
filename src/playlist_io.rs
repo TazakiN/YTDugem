@@ -3,6 +3,7 @@
 use crate::model::Track;
 use anyhow::{bail, Context, Result};
 use std::{
+    collections::HashSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -81,10 +82,10 @@ pub fn write_m3u(tracks: &[Track]) -> String {
 }
 
 /// A CSV field, quoted when it holds a comma, quote or line break (RFC 4180). A leading `=`,
-/// `+`, `@` or tab gets a `'` so spreadsheet apps do not run a song title as a formula.
+/// `+`, `-`, `@`, tab or carriage return gets a `'` so spreadsheet apps do not run a song title as a formula.
 fn csv_field(s: &str) -> String {
     let mut s = s.to_owned();
-    if s.starts_with(['=', '+', '@', '\t', '\r']) {
+    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
         s.insert(0, '\'');
     }
     if s.contains([',', '"', '\n', '\r']) {
@@ -168,13 +169,6 @@ pub struct Parsed {
     pub skipped: usize,
 }
 
-fn valid_video_id(id: &str) -> bool {
-    id.len() == 11
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
 /// The video ID of a YouTube or YouTube Music URL (`watch?v=`, `youtu.be/`), checked for shape.
 pub fn youtube_id(url: &str) -> Option<String> {
     let rest = url
@@ -194,7 +188,7 @@ pub fn youtube_id(url: &str) -> Option<String> {
         }
         _ => return None,
     };
-    valid_video_id(&id).then_some(id)
+    crate::services::is_video_id(&id).then_some(id)
 }
 
 /// `#EXTINF:<seconds>,<artist> - <title>` → (seconds, artist, title).
@@ -241,6 +235,7 @@ fn is_network_or_device(entry: &str) -> bool {
 pub fn parse_m3u(text: &str, base: Option<&Path>, usable: impl Fn(&Path) -> bool) -> Parsed {
     let mut parsed = Parsed::default();
     let mut info: Option<(f64, String, String)> = None;
+    let mut seen: HashSet<String> = HashSet::new();
     for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -294,7 +289,7 @@ pub fn parse_m3u(text: &str, base: Option<&Path>, usable: impl Fn(&Path) -> bool
             })
         };
         match track {
-            Some(t) if !parsed.tracks.iter().any(|o| o.key() == t.key()) => parsed.tracks.push(t),
+            Some(t) if seen.insert(t.key().to_owned()) => parsed.tracks.push(t),
             _ => parsed.skipped += 1,
         }
     }
@@ -378,7 +373,10 @@ mod tests {
         assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(csv_field("two\nlines"), "\"two\nlines\"");
         assert_eq!(csv_field("=SUM(A1)"), "'=SUM(A1)");
-        assert_eq!(csv_field("-ish"), "-ish");
+        assert_eq!(csv_field("-ish"), "'-ish");
+        assert_eq!(csv_field("-HYPERLINK(\"x\")"), "\"'-HYPERLINK(\"\"x\"\")\"");
+        assert_eq!(csv_field("-2+3"), "'-2+3");
+        assert_eq!(csv_field("a-b"), "a-b");
         let text = write_csv(&[online("dQw4w9WgXcQ", "Hi, \"there\"", "Rick", 0.0)]);
         assert_eq!(
             text,
@@ -407,6 +405,14 @@ mod tests {
         assert_eq!(youtube_id("https://youtu.be/short"), None);
         assert_eq!(youtube_id("https://youtu.be/dQw4w9WgX;Q"), None);
         assert_eq!(youtube_id("ftp://youtu.be/dQw4w9WgXcQ"), None);
+    }
+
+    #[test]
+    fn parse_m3u_dedupes_many_entries() {
+        let text = "https://youtu.be/dQw4w9WgXcQ\n".repeat(5000) + "https://youtu.be/abcdefghijk\n";
+        let parsed = parse_m3u(&text, None, |_| false);
+        assert_eq!(parsed.tracks.len(), 2);
+        assert_eq!(parsed.skipped, 4999);
     }
 
     #[test]

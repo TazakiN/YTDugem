@@ -750,39 +750,44 @@ fn genius(track: &Track) -> Result<Option<Vec<LyricLine>>> {
 }
 
 fn genius_html_lines(html: &str) -> Vec<LyricLine> {
-    let Some(marker) = html.find("data-lyrics-container") else {
-        return vec![];
-    };
-    let Some(mut pos) = html[marker..].find('>').map(|n| marker + n + 1) else {
-        return vec![];
-    };
-    let mut depth = 1usize;
+    // Long songs are split over several `data-lyrics-container` divs: read all of them.
     let mut text = String::new();
-    while pos < html.len() {
-        let Some(open) = html[pos..].find('<').map(|n| pos + n) else {
-            text.push_str(&html[pos..]);
+    let mut from = 0;
+    while let Some(marker) = html[from..].find("data-lyrics-container").map(|n| from + n) {
+        let Some(mut pos) = html[marker..].find('>').map(|n| marker + n + 1) else {
             break;
         };
-        text.push_str(&html[pos..open]);
-        let Some(close) = html[open..].find('>').map(|n| open + n) else {
-            break;
-        };
-        let tag = html[open + 1..close].trim();
-        if tag.starts_with("/div") {
-            depth -= 1;
-            if depth == 0 {
+        let mut depth = 1usize;
+        while pos < html.len() {
+            let Some(open) = html[pos..].find('<').map(|n| pos + n) else {
+                text.push_str(&html[pos..]);
+                pos = html.len();
                 break;
-            }
-            text.push('\n');
-        } else if tag.starts_with("div") && !tag.ends_with('/') {
-            if !text.ends_with('\n') {
+            };
+            text.push_str(&html[pos..open]);
+            let Some(close) = html[open..].find('>').map(|n| open + n) else {
+                pos = html.len();
+                break;
+            };
+            let tag = html[open + 1..close].trim();
+            pos = close + 1;
+            if tag.starts_with("/div") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                text.push('\n');
+            } else if tag.starts_with("div") && !tag.ends_with('/') {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                depth += 1;
+            } else if tag.starts_with("br") || tag.starts_with("/p") {
                 text.push('\n');
             }
-            depth += 1;
-        } else if tag.starts_with("br") || tag.starts_with("/p") {
-            text.push('\n');
         }
-        pos = close + 1;
+        text.push('\n');
+        from = pos;
     }
     text.replace("&amp;", "&")
         .replace("&#x27;", "'")
@@ -1330,9 +1335,14 @@ fn parse_lrc_stamp(stamp: &str) -> Option<f64> {
 fn parse_ttml(raw: &str) -> Option<Vec<LyricLine>> {
     let mut out = Vec::new();
     let mut rest = raw;
-    while let Some(start) = rest.find("<p") {
+    while let Some(start) = next_p_open(rest) {
         rest = &rest[start..];
         let close = rest.find('>')?;
+        if rest[..close].ends_with('/') {
+            // `<p .../>` holds no words.
+            rest = &rest[close + 1..];
+            continue;
+        }
         let attrs = &rest[2..close];
         let end = rest[close + 1..].find("</p>")? + close + 1;
         let body = &rest[close + 1..end];
@@ -1375,6 +1385,17 @@ fn parse_ttml(raw: &str) -> Option<Vec<LyricLine>> {
     usable(&out).then_some(out)
 }
 
+/// Where the next `<p>` element opens: `<p` followed by whitespace, `>` or `/`, never
+/// `<param>`, `<profile>` and the like.
+fn next_p_open(raw: &str) -> Option<usize> {
+    raw.match_indices("<p").map(|(i, _)| i).find(|&i| {
+        raw[i + 2..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/')
+    })
+}
+
 /// The answering vocal as a line of its own, opening on its first word.
 fn backing_line(words: Vec<TimedWord>) -> Option<Box<LyricLine>> {
     let time = words.first()?.start;
@@ -1404,6 +1425,11 @@ fn ttml_words(body: &str) -> (Vec<TimedWord>, Vec<TimedWord>) {
             *gap |= strip_tags(&rest[..open]).chars().any(char::is_whitespace);
             rest = &rest[open..];
             let Some(gt) = rest.find('>') else { return };
+            if rest[..gt].ends_with('/') {
+                // `<span .../>` has no content and no closing tag.
+                rest = &rest[gt + 1..];
+                continue;
+            }
             let attrs = &rest[5..gt];
             let inner_start = gt + 1;
             let mut depth = 1usize;
@@ -1424,8 +1450,11 @@ fn ttml_words(body: &str) -> (Vec<TimedWord>, Vec<TimedWord>) {
                         pos = c + 7;
                     }
                     (Some(o), _) => {
-                        depth += 1;
-                        pos = rest[o..].find('>').map_or(rest.len(), |n| o + n + 1);
+                        let tag_end = rest[o..].find('>').map(|n| o + n);
+                        if !tag_end.is_some_and(|e| rest[o..e].ends_with('/')) {
+                            depth += 1;
+                        }
+                        pos = tag_end.map_or(rest.len(), |e| e + 1);
                     }
                     _ => return,
                 }

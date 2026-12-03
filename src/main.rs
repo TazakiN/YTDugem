@@ -75,7 +75,7 @@ fn main() -> eframe::Result {
     };
     #[cfg(windows)]
     tray::listen_for_second_launch(&store::data_path());
-    update::cleanup();
+    update::cleanup(after_update);
     auth::sweep_leftovers();
     // Windows cannot replace a running mpv, so a spare starts once the tools are all there.
     let missing_tools = tools::missing();

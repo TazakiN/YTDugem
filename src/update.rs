@@ -27,6 +27,9 @@ pub const PACKAGE: &str = "YTDugem-windows-x86_64.zip";
 /// Download, extraction and the replaced files, inside the app folder (same volume, so the swap
 /// is a rename). Removed at the next start.
 const STAGING: &str = ".update";
+/// Written inside `.update` once `apply` finishes swapping every file, so a later cleanup knows
+/// `.update/old` is no longer needed for rollback recovery.
+const APPLIED_MARKER: &str = ".applied";
 /// Passed to the restarted app: wait for the old one to release the library lock.
 pub const AFTER_UPDATE: &str = "--after-update";
 
@@ -160,7 +163,7 @@ pub fn portable_dir() -> Option<PathBuf> {
 /// `YTDugem` folder, the whole new package. Nothing outside `.update` is touched.
 pub fn download(package: &Package, dir: &Path, progress: impl Fn(f32)) -> Result<PathBuf> {
     let staging = dir.join(STAGING);
-    let _ = fs::remove_dir_all(&staging);
+    prepare_staging(dir, &staging)?;
     fs::create_dir_all(&staging).with_context(|| {
         format!(
             "Cannot write to {}; download the update from its release page instead",
@@ -297,6 +300,29 @@ fn system_tool(name: &str) -> PathBuf {
 /// everything moved so far goes back, so the app folder is left as it was; when a rename back
 /// fails, the error is [`NotRestored`]. What an earlier attempt left in `.update/old` is put back
 /// first, never deleted.
+/// Clears `.update` before a fresh download, but never deletes un-restored originals from an
+/// earlier failed rollback: puts `.update/old` back first (or stops with [`NotRestored`]).
+fn prepare_staging(dir: &Path, staging: &Path) -> Result<()> {
+    if !staging.join(APPLIED_MARKER).is_file() {
+        restore(dir, &staging.join("old"))?;
+    }
+    let _ = fs::remove_dir_all(staging);
+    Ok(())
+}
+
+fn dir_has_entries(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .is_some()
+}
+
+/// Whether `.update` can be deleted safely on startup. When an earlier rollback failed (no
+/// `.applied` marker and `.update/old` still holds original files), normal startup keeps it.
+fn can_cleanup(staging: &Path, after_update: bool) -> bool {
+    after_update || staging.join(APPLIED_MARKER).is_file() || !dir_has_entries(&staging.join("old"))
+}
+
 pub fn apply(dir: &Path, staged: &Path) -> Result<()> {
     let old = dir.join(STAGING).join("old");
     restore(dir, &old)?;
@@ -306,7 +332,9 @@ pub fn apply(dir: &Path, staged: &Path) -> Result<()> {
         .map(|entry| entry.map(|e| e.file_name()))
         .collect::<std::io::Result<_>>()?;
     names.sort();
-    swap(dir, staged, &old, names)
+    swap(dir, staged, &old, names)?;
+    let _ = fs::write(dir.join(STAGING).join(APPLIED_MARKER), b"");
+    Ok(())
 }
 
 /// Puts back what an earlier attempt, whose rollback failed, left in `old`. Nothing in `old`
@@ -434,11 +462,12 @@ pub fn restart(dir: &Path) -> Result<()> {
 }
 
 /// Removes what the last update left behind. The old exe may still be exiting, so retry briefly.
-pub fn cleanup() {
+/// On a normal start, keeps `.update` if a failed rollback left un-restored originals in `.update/old`.
+pub fn cleanup(after_update: bool) {
     let Some(staging) = portable_dir().map(|d| d.join(STAGING)) else {
         return;
     };
-    if !staging.exists() {
+    if !staging.exists() || !can_cleanup(&staging, after_update) {
         return;
     }
     std::thread::spawn(move || {
@@ -688,6 +717,36 @@ mod tests {
             fs::read_to_string(staged.join("YTDugem.exe")).unwrap(),
             "new"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_and_download_preserve_unrestored_originals() {
+        let root = std::env::temp_dir().join(format!("ytdugem-preserve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app = root.join("app");
+        let staging = app.join(STAGING);
+        let old = staging.join("old");
+        package(&app, "current");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("YTDugem.exe"), "original").unwrap();
+
+        // Failed rollback left `.update/old` without `.applied`: normal startup must keep it,
+        // and a fresh download must refuse rather than deleting `.update/old`.
+        assert!(!can_cleanup(&staging, false));
+        let err = prepare_staging(&app, &staging).unwrap_err();
+        assert!(err.downcast_ref::<NotRestored>().is_some());
+        assert_eq!(
+            fs::read_to_string(old.join("YTDugem.exe")).unwrap(),
+            "original"
+        );
+
+        // Once the update actually succeeded (`.applied` marker or `--after-update`), cleanup is safe.
+        assert!(can_cleanup(&staging, true));
+        fs::write(staging.join(APPLIED_MARKER), b"").unwrap();
+        assert!(can_cleanup(&staging, false));
+        prepare_staging(&app, &staging).unwrap();
+        assert!(!staging.exists());
         fs::remove_dir_all(&root).unwrap();
     }
 }

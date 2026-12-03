@@ -2,8 +2,7 @@
 //! rows can show their rating (upstream desktop `DesktopSongMenu` like/dislike rows).
 
 use super::{
-    account_call, continuation, find_renderer, parse_collection, valid_video_id, LikeStatus,
-    MAX_PAGES,
+    account_call, continuation, find_renderer, is_video_id, parse_collection, LikeStatus, MAX_PAGES,
 };
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -11,7 +10,7 @@ use std::collections::HashSet;
 
 /// The InnerTube endpoint and body that set a song's rating.
 fn rating_request(video_id: &str, status: LikeStatus) -> Result<(&'static str, Value)> {
-    if !valid_video_id(video_id) {
+    if !is_video_id(video_id) {
         bail!("Not a YouTube video ID: {video_id}");
     }
     let endpoint = match status {
@@ -34,7 +33,7 @@ fn liked_page(v: &Value) -> (Vec<String>, Option<String>) {
         .tracks
         .into_iter()
         .map(|t| t.id)
-        .filter(|id| valid_video_id(id))
+        .filter(|id| is_video_id(id))
         .collect();
     (ids, next_page(v))
 }

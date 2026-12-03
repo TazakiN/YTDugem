@@ -47,7 +47,12 @@ if ($Test) {
     $dir = Join-Path $env:TEMP "ytdugem-installer-test-$PID"
     $data = Join-Path $env:TEMP "ytdugem-installer-data-$PID"
     $log = Join-Path $env:TEMP "ytdugem-installer-$PID.log"
-    $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir", "/LOG=$log" -Wait -PassThru
+    $savedEnv = @{
+        BITCHORD_DATA_DIR = $env:BITCHORD_DATA_DIR
+        BITCHORD_AUDIO_OUTPUT = $env:BITCHORD_AUDIO_OUTPUT
+        YTDUGEM_NO_UPDATE_CHECK = $env:YTDUGEM_NO_UPDATE_CHECK
+    }
+    $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "`"/DIR=$dir`"", "`"/LOG=$log`"" -Wait -PassThru
     if ($p.ExitCode) { throw "Setup exited with $($p.ExitCode); see $log" }
     try {
         foreach ($file in 'YTDugem.exe', 'unins000.exe') {
@@ -81,10 +86,22 @@ if ($Test) {
             Write-Host 'Installed copy starts.'
         }
     } finally {
-        $u = Start-Process (Join-Path $dir 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
-        # The uninstaller hands off to a temporary copy; give it a moment to finish.
-        for ($i = 0; $i -lt 30 -and (Test-Path (Join-Path $dir 'YTDugem.exe')); $i++) { Start-Sleep -Milliseconds 500 }
+        foreach ($pair in $savedEnv.GetEnumerator()) {
+            if ($null -eq $pair.Value) {
+                Remove-Item "Env:$($pair.Key)" -ErrorAction SilentlyContinue
+            } else {
+                Set-Item "Env:$($pair.Key)" $pair.Value
+            }
+        }
+        $uninst = Join-Path $dir 'unins000.exe'
+        if (Test-Path $uninst) {
+            $u = Start-Process $uninst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+            if ($u.ExitCode) { Write-Warning "Uninstaller exited with $($u.ExitCode)" }
+            # The uninstaller hands off to a temporary copy; give it a moment to finish.
+            for ($i = 0; $i -lt 30 -and (Test-Path (Join-Path $dir 'YTDugem.exe')); $i++) { Start-Sleep -Milliseconds 500 }
+        }
         Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
+        Remove-Item -Force $log -ErrorAction SilentlyContinue
     }
     if (Test-Path (Join-Path $dir 'YTDugem.exe')) { throw "Uninstall left files in $dir" }
     foreach ($item in 'tools', 'runtime-sources.json') {
