@@ -527,6 +527,7 @@ impl Player {
                     "starting mpv (install mpv or set BITCHORD_MPV)".into()
                 }
             })?;
+        #[cfg(windows)]
         end_with_this_process(&child);
         self.child = Some(child);
         self.cookie_file = cookies;
