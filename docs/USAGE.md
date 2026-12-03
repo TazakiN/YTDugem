@@ -4,15 +4,17 @@
 
 ### Windows installer
 
-Run `YTDugem-windows-x86_64-setup.exe` from the [latest release](https://github.com/TazakiN/YTDugem/releases/latest). It installs for the current user into `%LOCALAPPDATA%\Programs\YTDugem` without administrator access, and adds a Start menu entry (and, optionally, a desktop shortcut). It contains the same files as the portable ZIP. Uninstall it from **Settings → Apps**. Your library and sign-in are kept.
+Run `YTDugem-windows-x86_64-setup.exe` from the [latest release](https://github.com/TazakiN/YTDugem/releases/latest). It installs for the current user into `%LOCALAPPDATA%\Programs\YTDugem` without administrator access, and adds a Start menu entry (and, optionally, a desktop shortcut). It contains the same files as the portable ZIP, and downloads the audio tools on first start the same way. Uninstall it from **Settings → Apps**. Your library and sign-in are kept.
 
 ### Windows portable ZIP
 
-Extract **all** of `YTDugem-windows-x86_64.zip`, then double-click `YTDugem/YTDugem.exe`. Keep its `tools` folder beside the executable. mpv, yt-dlp, FFmpeg/ffprobe and Deno are included. You do not need to install audio tools, use administrator access, or change the system `PATH`. **The `.exe` alone is not a portable distribution.** The app prepends its own `tools` folder to the environment inherited by its audio processes.
+Extract `YTDugem-windows-x86_64.zip`, then double-click `YTDugem/YTDugem.exe`. The ZIP holds only the app (about 14 MB). On first start, a **Getting the audio tools** dialog downloads mpv, yt-dlp, FFmpeg/ffprobe and Deno, about 200 MB, straight from each project's GitHub release into a `tools` folder beside the executable. Each download is the version pinned in `scripts/runtime-tools.json` and is checked against its SHA-256. The app cannot be used until the download finishes; if it fails, the dialog shows why and offers **Retry**. This needs internet access once, and again only when a later release pins another version of a tool. You do not need to install audio tools, use administrator access, or change the system `PATH`. The app prepends its own `tools` folder to the environment inherited by its audio processes. Copies from 0.4.8 and earlier, whose ZIP carried the tools, keep theirs.
+
+For a computer without internet access, use `YTDugem-windows-x86_64-full.zip` instead (about 210 MB). It already holds the same pinned tools in `tools`, with their licenses in `third-party`, so nothing is downloaded. Extract all of it and keep the `tools` folder and `runtime-sources.json` beside `YTDugem.exe`. Updates still need internet access, and keep the tools you have.
 
 #### Updates
 
-At startup, YTDugem checks the [latest release](https://github.com/TazakiN/YTDugem/releases/latest) on GitHub. **Settings → About → Check for updates** runs the same check. When a newer stable release exists, a dialog offers **Update now**. The app downloads the update into a `.update` folder beside `YTDugem.exe`: only the parts of the release that changed (usually just the app, not the bundled tools), each checked against the SHA-256 in the release's parts list. A release without that list is downloaded as the whole ZIP and checked against its `.sha256` file. When you choose **Restart now**, it stops playback, swaps in the new files and restarts. Your library and sign-in live in the application-data directory and are not touched. If any file cannot be replaced, the folder is restored and an error is shown. Pre-releases are never offered.
+At startup, YTDugem checks the [latest release](https://github.com/TazakiN/YTDugem/releases/latest) on GitHub. **Settings → About → Check for updates** runs the same check. When a newer stable release exists, a dialog offers **Update now**. The app downloads the release ZIP into a `.update` folder beside `YTDugem.exe` and checks it against its `.sha256` file. The ZIP holds only the app, so the `tools` folder is kept; a tool whose pinned version changed is downloaded again at the next start. When you choose **Restart now**, it stops playback, swaps in the new files and restarts. Your library and sign-in live in the application-data directory and are not touched. If any file cannot be replaced, the folder is restored and an error is shown. Pre-releases are never offered.
 
 Installed and portable copies update the same way. In-place updates need a folder you can write to, with `YTDugem.exe` and `tools/mpv.exe` beside it. The installer's folder qualifies, and for an installed copy the update also changes the version shown in Apps & features. Elsewhere (a build from `target/`, a renamed exe, Linux), the dialog opens the release page instead. Set `YTDUGEM_NO_UPDATE_CHECK=1` to skip the startup check. This differs from upstream, whose dialog only opens the installer in the browser.
 
@@ -24,7 +26,7 @@ Install [Rust](https://rustup.rs), **mpv**, **yt-dlp**, and **FFmpeg** (includin
 cargo run --release --locked
 ```
 
-On Windows, use Rust with the MSVC build tools. Build the portable ZIP with `cargo xtask package`. It needs Python, plus 7-Zip or native Windows `tar` with 7z support; set `SEVENZIP` to override the 7-Zip path. Runtime downloads are version-pinned and SHA-256 checked. Without the portable package, install mpv, yt-dlp and FFmpeg yourself or use the executable overrides below.
+On Windows, use Rust with the MSVC build tools. Build the portable ZIP with `cargo xtask package`. It needs Python, plus 7-Zip or native Windows `tar` with 7z support; set `SEVENZIP` to override the 7-Zip path. The packager also fetches the same pinned, SHA-256-checked tools into `dist/tools`, which a build run from `target/` uses. Without them, a Windows build downloads its tools on first start like a release; elsewhere, install mpv, yt-dlp and FFmpeg yourself or use the executable overrides below.
 
 ### Linux
 

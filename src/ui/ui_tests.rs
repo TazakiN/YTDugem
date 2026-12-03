@@ -1271,3 +1271,25 @@ fn accessible_queue_rows_have_names() {
     assert_eq!(h.query_all_by_label("Reorder").count(), 3);
     assert_eq!(h.query_all_by_label("Remove from queue").count(), 3);
 }
+
+#[test]
+fn missing_tools_block_the_app_until_downloaded() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.tool_setup.missing = vec!["mpv".into(), "yt-dlp".into()];
+    app.tool_setup.progress = Some(0.25);
+    let mut h = harness(app, 1440.0, 900.0);
+    assert!(h.state().dialog_open());
+    h.get_by_label("Getting the audio tools");
+    assert!(h.query_by_label("Retry").is_none());
+    h.state_mut()
+        .tool_event(tool_setup::ToolEvent::Done(Err("offline".into())));
+    h.run();
+    assert!(h.state().dialog_open());
+    h.get_by_label("Download failed: offline");
+    h.get_by_label("Retry");
+    h.state_mut().tool_setup.missing.clear();
+    h.run();
+    assert!(!h.state().dialog_open());
+    assert!(h.query_by_label("Getting the audio tools").is_none());
+}

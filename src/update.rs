@@ -3,9 +3,8 @@
 //! Upstream `DesktopUpdateChecker` asks GitHub for the latest release once per launch and opens
 //! its installer in the browser. YTDugem ships a portable folder instead of an installer, so it
 //! can also update that folder itself: download the release ZIP, verify its SHA-256, extract it
-//! beside the app, swap the files and restart. Most releases change only the app, not the
-//! bundled tools, so a release also carries its package split into parts (the app, and each
-//! tool); the updater downloads only the parts whose files differ from the installed ones.
+//! beside the app, swap the files and restart. The package holds only the app: the tools come
+//! from their own projects (`crate::tools`), and the `tools` folder is left as it is.
 //! Releases are made by `.github/workflows/release.yml` (see `docs/RELEASING.md`); the asset
 //! names below must match it.
 
@@ -13,7 +12,6 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     ffi::OsString,
     fs,
     io::{Read, Write},
@@ -26,8 +24,6 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// GitHub's "latest" skips drafts and pre-releases, so only stable releases prompt anyone.
 const LATEST: &str = "https://api.github.com/repos/TazakiN/YTDugem/releases/latest";
 pub const PACKAGE: &str = "YTDugem-windows-x86_64.zip";
-/// The list of the package's parts, written by `scripts/package-windows.py`.
-pub const PARTS: &str = "YTDugem-windows-x86_64-update.json";
 /// Download, extraction and the replaced files, inside the app folder (same volume, so the swap
 /// is a rename). Removed at the next start.
 const STAGING: &str = ".update";
@@ -45,31 +41,11 @@ pub struct Release {
     pub package: Option<Package>,
 }
 
-/// Download links of one release, by asset name and only for fully uploaded assets.
+/// Download links of the portable ZIP and its `.sha256` file, only when both are fully uploaded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Package {
-    /// The portable ZIP and its `.sha256` file, used when the release has no parts list.
     pub zip: String,
     pub checksum: String,
-    /// The parts list (`PARTS`), and every asset, among them the parts it names.
-    pub parts: Option<String>,
-    pub assets: BTreeMap<String, String>,
-}
-
-/// `PARTS`: the package split into ZIPs that together hold exactly the full package's files.
-#[derive(Debug, Deserialize)]
-struct Parts {
-    parts: Vec<Part>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Part {
-    /// The release asset: a ZIP with the same `YTDugem/` top folder as the full package.
-    asset: String,
-    sha256: String,
-    size: u64,
-    /// Each file it holds, by path under `YTDugem/` with `/` separators, and its SHA-256.
-    files: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +70,7 @@ struct GitHubAsset {
     state: String,
 }
 
-fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
+pub(crate) fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(timeout)
@@ -124,23 +100,20 @@ fn newer_release(release: GitHubRelease, current: &str) -> Option<Release> {
     if !is_newer(&version, current) {
         return None;
     }
-    let assets: BTreeMap<String, String> = release
-        .assets
-        .into_iter()
-        .filter(|a| {
-            a.state == "uploaded" && a.browser_download_url.starts_with("https://github.com/")
-        })
-        .map(|a| (a.name, a.browser_download_url))
-        .collect();
-    let asset = |name: &str| assets.get(name).cloned();
+    let asset = |name: &str| {
+        release
+            .assets
+            .iter()
+            .find(|a| {
+                a.name == name
+                    && a.state == "uploaded"
+                    && a.browser_download_url.starts_with("https://github.com/")
+            })
+            .map(|a| a.browser_download_url.clone())
+    };
     let package = asset(PACKAGE)
         .zip(asset(&format!("{PACKAGE}.sha256")))
-        .map(|(zip, checksum)| Package {
-            zip,
-            checksum,
-            parts: asset(PARTS),
-            assets: assets.clone(),
-        });
+        .map(|(zip, checksum)| Package { zip, checksum });
     Some(Release {
         version,
         page: release.html_url,
@@ -198,122 +171,22 @@ pub fn download(package: &Package, dir: &Path, progress: impl Fn(f32)) -> Result
     let extracted = staging.join("new");
     let root = extracted.join("YTDugem");
     fs::create_dir_all(&root)?;
-    match &package.parts {
-        Some(url) => {
-            let parts: Parts = client
-                .get(url)
-                .send()?
-                .error_for_status()?
-                .json()
-                .context("The release's parts list is unreadable")?;
-            let mut done = 0;
-            stage_parts(&parts, dir, &root, |part, total| {
-                let url = package
-                    .assets
-                    .get(&part.asset)
-                    .with_context(|| format!("The release is missing {}", part.asset))?;
-                let zip = staging.join(&part.asset);
-                fetch(&client, url, &zip, &part.sha256, |n, _| {
-                    progress((done + n) as f32 / total as f32)
-                })?;
-                done += part.size;
-                extract(&zip, &extracted)?;
-                let _ = fs::remove_file(&zip);
-                Ok(())
-            })?;
+    let sums = client
+        .get(&package.checksum)
+        .send()?
+        .error_for_status()?
+        .text()?;
+    let expected = parse_checksum(&sums).context("The release's checksum file is unreadable")?;
+    let zip = staging.join(PACKAGE);
+    fetch(&client, &package.zip, &zip, &expected, |n, total| {
+        if let Some(total) = total {
+            progress(n as f32 / total as f32);
         }
-        None => {
-            let sums = client
-                .get(&package.checksum)
-                .send()?
-                .error_for_status()?
-                .text()?;
-            let expected =
-                parse_checksum(&sums).context("The release's checksum file is unreadable")?;
-            let zip = staging.join(PACKAGE);
-            fetch(&client, &package.zip, &zip, &expected, |n, total| {
-                if let Some(total) = total {
-                    progress(n as f32 / total as f32);
-                }
-            })?;
-            extract(&zip, &extracted)?;
-            let _ = fs::remove_file(&zip);
-        }
-    }
+    })?;
+    extract(&zip, &extracted)?;
+    let _ = fs::remove_file(&zip);
     check_package(&root)?;
     Ok(root)
-}
-
-/// Fills `root` with the new package. A part whose files are all installed in `dir` already is
-/// linked (or copied) from there; every other part comes from `fetch`, which downloads it and
-/// extracts it into `root`, and gets the bytes of all parts it will fetch. Fetched files are
-/// checked against the list.
-fn stage_parts(
-    parts: &Parts,
-    dir: &Path,
-    root: &Path,
-    mut fetch: impl FnMut(&Part, u64) -> Result<()>,
-) -> Result<()> {
-    if let Some(path) = parts
-        .parts
-        .iter()
-        .flat_map(|p| p.files.keys())
-        .find(|path| !is_plain_relative(path))
-    {
-        bail!("The release's parts list names an unsafe path {path:?}; nothing was changed");
-    }
-    let (installed, missing): (Vec<&Part>, Vec<&Part>) = parts.parts.iter().partition(|part| {
-        part.files
-            .iter()
-            .all(|(path, sha)| sha256_file(&dir.join(path)).is_ok_and(|h| h == *sha))
-    });
-    // Downloads first: extracting over a file linked below would write into the installed copy.
-    let total = missing.iter().map(|p| p.size).sum::<u64>().max(1);
-    for part in missing {
-        fetch(part, total)?;
-        for (path, sha) in &part.files {
-            if sha256_file(&root.join(path)).ok().as_ref() != Some(sha) {
-                bail!(
-                    "The update part {} does not match its list at {path}; nothing was changed",
-                    part.asset
-                );
-            }
-        }
-    }
-    for path in installed.iter().flat_map(|p| p.files.keys()) {
-        let (from, to) = (dir.join(path), root.join(path));
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // A hard link is instant and takes no space; where linking fails, copy.
-        if fs::hard_link(&from, &to).is_err() {
-            fs::copy(&from, &to).with_context(|| format!("Could not copy {}", from.display()))?;
-        }
-    }
-    Ok(())
-}
-
-/// A relative path that stays inside the folder it is joined to. Drive
-/// letters, stream names and backslashes are refused on every platform,
-/// since the package is extracted on Windows.
-fn is_plain_relative(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains([':', '\\'])
-        && Path::new(path)
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-}
-
-fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        match file.read(&mut buffer)? {
-            0 => return Ok(hex(&hasher.finalize())),
-            n => hasher.update(&buffer[..n]),
-        }
-    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -322,7 +195,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Downloads `url` to `path` and checks its SHA-256 against `expected`. `progress` gets the
 /// bytes so far and the size, when the server tells it.
-fn fetch(
+pub(crate) fn fetch(
     client: &reqwest::blocking::Client,
     url: &str,
     path: &Path,
@@ -352,7 +225,10 @@ fn fetch(
     }
     file.sync_all()?;
     if hex(&hasher.finalize()) != expected {
-        bail!("The downloaded update is damaged (SHA-256 mismatch); nothing was changed");
+        bail!(
+            "The download of {} is damaged (SHA-256 mismatch); nothing was changed",
+            url.rsplit('/').next().unwrap_or(url)
+        );
     }
     Ok(())
 }
@@ -376,17 +252,20 @@ impl std::fmt::Display for NotRestored {
 
 impl std::error::Error for NotRestored {}
 
+/// The package is the app alone. One that carries `tools` would replace the downloaded ones
+/// without updating their record (`crate::tools`), so it is refused.
 fn check_package(root: &Path) -> Result<()> {
-    for required in ["YTDugem.exe", "tools/mpv.exe", "tools/yt-dlp.exe"] {
-        if !root.join(required).is_file() {
-            bail!("The update package is missing {required}; nothing was changed");
-        }
+    if !root.join("YTDugem.exe").is_file() {
+        bail!("The update package is missing YTDugem.exe; nothing was changed");
+    }
+    if root.join("tools").exists() {
+        bail!("The update package carries a tools folder; nothing was changed");
     }
     Ok(())
 }
 
 /// Windows' own `tar` (bsdtar) reads ZIP and refuses paths that leave the destination.
-fn extract(zip: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn extract(zip: &Path, destination: &Path) -> Result<()> {
     let mut command = Command::new(system_tool("tar.exe"));
     command.arg("-xf").arg(zip).arg("-C").arg(destination);
     #[cfg(windows)]
@@ -642,16 +521,6 @@ mod tests {
             package.checksum,
             format!("https://github.com/dl/{PACKAGE}.sha256")
         );
-        // A release from before the parts list updates from the full ZIP.
-        assert_eq!(package.parts, None);
-        let with_parts = [both[0], both[1], (PARTS, "uploaded")];
-        let package = newer_release(release("v0.2.0", &with_parts), "0.1.0")
-            .and_then(|r| r.package)
-            .unwrap();
-        assert_eq!(
-            package.parts,
-            Some(format!("https://github.com/dl/{PARTS}"))
-        );
         // Without a checksum, or mid-upload, only the release page is offered.
         let no_sum = newer_release(release("v0.2.0", &[(PACKAGE, "uploaded")]), "0.1.0");
         assert_eq!(no_sum.unwrap().package, None);
@@ -671,115 +540,6 @@ mod tests {
         assert_eq!(newer_release(pre, "0.1.0"), None);
     }
 
-    fn sha(text: &str) -> String {
-        hex(&Sha256::digest(text.as_bytes()))
-    }
-
-    /// Parts as `(asset, [(path, content)])`, with the hashes of those contents.
-    fn parts(list: &[(&str, &[(&str, &str)])]) -> Parts {
-        Parts {
-            parts: list
-                .iter()
-                .map(|(asset, files)| Part {
-                    asset: (*asset).into(),
-                    sha256: String::new(),
-                    size: 10,
-                    files: files.iter().map(|(p, c)| ((*p).into(), sha(c))).collect(),
-                })
-                .collect(),
-        }
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("ytdugem-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    #[test]
-    fn downloads_only_the_parts_that_changed() {
-        let root = scratch("parts");
-        let (app, new) = (root.join("app"), root.join("new"));
-        package(&app, "old");
-        fs::write(app.join("tools/mpv.exe"), "mpv 1").unwrap();
-        fs::write(app.join("tools/yt-dlp.exe"), "yt-dlp 1").unwrap();
-        let list: &[(&str, &[(&str, &str)])] = &[
-            ("app.zip", &[("YTDugem.exe", "app 2")]),
-            ("mpv.zip", &[("tools/mpv.exe", "mpv 1")]),
-            ("yt-dlp.zip", &[("tools/yt-dlp.exe", "yt-dlp 2")]),
-        ];
-        let mut fetched = vec![];
-        stage_parts(&parts(list), &app, &new, |part, total| {
-            fetched.push((part.asset.clone(), total));
-            let (_, files) = list.iter().find(|(a, _)| *a == part.asset).unwrap();
-            for (path, content) in files.iter() {
-                fs::create_dir_all(new.join(path).parent().unwrap())?;
-                fs::write(new.join(path), content)?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(fetched, [("app.zip".into(), 20), ("yt-dlp.zip".into(), 20)]);
-        for (path, content) in [
-            ("YTDugem.exe", "app 2"),
-            ("tools/mpv.exe", "mpv 1"),
-            ("tools/yt-dlp.exe", "yt-dlp 2"),
-        ] {
-            assert_eq!(fs::read_to_string(new.join(path)).unwrap(), content);
-        }
-        // The installed copy is untouched until `apply`.
-        assert_eq!(fs::read_to_string(app.join("YTDugem.exe")).unwrap(), "old");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_part_that_does_not_match_its_list_is_refused() {
-        let root = scratch("parts-bad");
-        let (app, new) = (root.join("app"), root.join("new"));
-        package(&app, "old");
-        fs::create_dir_all(&new).unwrap();
-        let list = parts(&[("app.zip", &[("YTDugem.exe", "app 2")])]);
-        let result = stage_parts(&list, &app, &new, |_, _| {
-            fs::write(new.join("YTDugem.exe"), "tampered")?;
-            Ok(())
-        });
-        assert!(result.unwrap_err().to_string().contains("does not match"));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_path_leaving_the_package_is_refused_before_anything_is_fetched() {
-        let root = scratch("parts-path");
-        for path in [
-            "../outside.exe",
-            "C:/Windows/x.exe",
-            "C:x.exe",
-            "tools\\..\\..\\x",
-            "/etc/x",
-            "tools/../../x",
-            "",
-        ] {
-            let list = parts(&[("app.zip", &[(path, "x")])]);
-            let result = stage_parts(&list, &root, &root.join("new"), |_, _| {
-                panic!("fetched despite the unsafe path {path:?}")
-            });
-            assert!(result.is_err(), "{path:?}");
-        }
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn reads_the_parts_list_the_packager_writes() {
-        let parts: Parts = serde_json::from_str(
-            r#"{"parts": [{"asset": "YTDugem-windows-x86_64-part-app.zip", "sha256": "ab",
-                "size": 12, "files": {"YTDugem.exe": "cd", "tools/x.dll": "ef"}}]}"#,
-        )
-        .unwrap();
-        assert_eq!(parts.parts[0].files["tools/x.dll"], "ef");
-        assert_eq!(parts.parts[0].size, 12);
-    }
-
     #[test]
     fn reads_sha256sum_lines() {
         let hash = "AB".repeat(32);
@@ -792,10 +552,25 @@ mod tests {
     }
 
     fn package(root: &Path, marker: &str) {
-        fs::create_dir_all(root.join("tools")).unwrap();
-        for file in ["YTDugem.exe", "tools/mpv.exe", "tools/yt-dlp.exe"] {
+        fs::create_dir_all(root.join("source")).unwrap();
+        for file in ["YTDugem.exe", "source/main.rs"] {
             fs::write(root.join(file), marker).unwrap();
         }
+    }
+
+    #[test]
+    fn a_package_is_the_app_alone() {
+        let root = std::env::temp_dir().join(format!("ytdugem-package-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        package(&root, "new");
+        check_package(&root).unwrap();
+        // The downloaded tools stay as they are, recorded in `runtime-sources.json`.
+        fs::create_dir_all(root.join("tools")).unwrap();
+        assert!(check_package(&root).is_err());
+        fs::remove_dir_all(root.join("tools")).unwrap();
+        fs::remove_file(root.join("YTDugem.exe")).unwrap();
+        assert!(check_package(&root).is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -811,7 +586,7 @@ mod tests {
         apply(&app, &staged).unwrap();
         assert_eq!(fs::read_to_string(app.join("YTDugem.exe")).unwrap(), "new");
         assert_eq!(
-            fs::read_to_string(app.join("tools/mpv.exe")).unwrap(),
+            fs::read_to_string(app.join("source/main.rs")).unwrap(),
             "new"
         );
         assert_eq!(fs::read_to_string(app.join("NOTICE")).unwrap(), "new");
@@ -834,8 +609,8 @@ mod tests {
         package(&app, "old");
         package(&staged, "new");
         fs::create_dir_all(&old).unwrap();
-        // `missing` fails after the exe and tools have moved, like a tool still in use.
-        let names = ["YTDugem.exe", "tools", "missing"]
+        // `missing` fails after the exe and source have moved, like a file still in use.
+        let names = ["YTDugem.exe", "source", "missing"]
             .map(OsString::from)
             .to_vec();
         let error = swap(&app, &staged, &old, names).unwrap_err();
@@ -843,7 +618,7 @@ mod tests {
         assert!(format!("{error:#}").contains("left unchanged"));
         assert_eq!(fs::read_to_string(app.join("YTDugem.exe")).unwrap(), "old");
         assert_eq!(
-            fs::read_to_string(app.join("tools/mpv.exe")).unwrap(),
+            fs::read_to_string(app.join("source/main.rs")).unwrap(),
             "old"
         );
         assert_eq!(
@@ -851,7 +626,7 @@ mod tests {
             "new"
         );
         assert_eq!(
-            fs::read_to_string(staged.join("tools/mpv.exe")).unwrap(),
+            fs::read_to_string(staged.join("source/main.rs")).unwrap(),
             "new"
         );
         assert!(fs::read_dir(&old).unwrap().next().is_none());
@@ -876,7 +651,7 @@ mod tests {
                 fs::rename(from, to)
             }
         };
-        let names = ["YTDugem.exe", "tools"].map(OsString::from).to_vec();
+        let names = ["YTDugem.exe", "source"].map(OsString::from).to_vec();
         let error = swap_with(&app, &staged, &old, names, &rename).unwrap_err();
         assert!(error.downcast_ref::<NotRestored>().is_some());
         assert!(!app.join("YTDugem.exe").exists());

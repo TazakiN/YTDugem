@@ -33,7 +33,7 @@ The orchestrator assigns disjoint files, reviews diffs, resolves integration, an
 - Upstream behavior identified and mapped to a reachable Rust UI path.
 - Logic covered by runnable offline tests, including malformed input/failure handling where relevant.
 - `cargo fmt --check`, `cargo clippy --locked -- -D warnings`, `cargo test --locked`, and `cargo build --release --locked` pass.
-- Runtime/IPC/playback/package changes checked against the actual complete Windows ZIP with a system-only `PATH`.
+- Runtime/IPC/playback/package changes checked against the actual Windows ZIP, with the tools it downloads, under a system-only `PATH`.
 - Null-output decoding, non-null Windows output, and user-confirmed audible playback are distinct claims. A non-null backend alone does not prove the user heard sound.
 - Live provider tests and real-account sign-in reported separately. Missing credentials, network restrictions, and ignored tests are limitations, not passes.
 - README and `docs/USAGE.md` describe what was delivered, not what was planned.

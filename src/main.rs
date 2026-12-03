@@ -12,6 +12,7 @@ mod runtime;
 mod services;
 mod stats;
 mod store;
+mod tools;
 #[cfg(windows)]
 mod tray;
 mod ui;
@@ -76,8 +77,12 @@ fn main() -> eframe::Result {
     tray::listen_for_second_launch(&store::data_path());
     update::cleanup();
     auth::sweep_leftovers();
-    // So the first track played starts without waiting for mpv to launch.
-    player::start_spare();
+    // Windows cannot replace a running mpv, so a spare starts once the tools are all there.
+    let missing_tools = tools::missing();
+    if missing_tools.is_empty() {
+        // So the first track played starts without waiting for mpv to launch.
+        player::start_spare();
+    }
     let icon = image::load_from_memory(include_bytes!("../assets/icon.png"))
         .ok()
         .map(|image| {
@@ -114,7 +119,8 @@ fn main() -> eframe::Result {
                     .with_player_open(play, open_player)
                     .with_artist_open(open_artist)
                     .with_updated(after_update)
-                    .with_startup_warning(startup_warning),
+                    .with_startup_warning(startup_warning)
+                    .with_tool_setup(missing_tools),
             ))
         }),
     )

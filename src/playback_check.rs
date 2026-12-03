@@ -50,6 +50,12 @@ fn wait_for(
 }
 
 fn check(source: &str) -> Result<Value> {
+    // As the GUI does at first start: the package carries no tools.
+    let missing = crate::tools::missing();
+    if !missing.is_empty() {
+        eprintln!("Downloading {}", missing.join(", "));
+        crate::tools::install(&missing, |_| ()).context("Downloading the tools")?;
+    }
     let mut player = Player::new();
     let audio = crate::store::Library::load(&crate::store::data_path())?.audio;
     player.load_with_audio(source, 15.0, 1.0, &audio)?;

@@ -15,9 +15,8 @@ try {
     $Reports = (Resolve-Path $Reports).ProviderPath
     Expand-Archive -LiteralPath (Resolve-Path $Package).Path -DestinationPath $work
     $exe = Join-Path $work 'YTDugem\YTDugem.exe'
-    foreach ($tool in @('mpv','yt-dlp','ffmpeg','ffprobe','deno')) {
-        if (!(Test-Path (Join-Path $work ('YTDugem\tools\'+$tool+'.exe')))) { throw ('Missing bundled '+$tool) }
-    }
+    # The full ZIP carries the tools; the app ZIP downloads them at the first check.
+    $bundled = Test-Path (Join-Path $work 'YTDugem\tools')
     # No externally installed audio tools, executable overrides, or helpful caller PATH.
     $env:PATH = Join-Path $env:SystemRoot 'System32'
     $env:BITCHORD_MPV = $null
@@ -51,13 +50,14 @@ try {
         $app.StartInfo = $info
         [void]$app.Start()
         $errors = $app.StandardError.ReadToEndAsync()
-        if (!$app.WaitForExit(100000)) {
+        if (!$app.WaitForExit(600000)) {
             & "$env:SystemRoot\System32\taskkill.exe" /PID $app.Id /T /F | Out-Null
             throw ('Playback test hung: '+$name)
         }
         $app.WaitForExit()
         [IO.File]::WriteAllText($stderr,$errors.GetAwaiter().GetResult())
         Copy-Item -LiteralPath $stderr -Destination (Join-Path $Reports ($name+'.stderr.log'))
+        if ($bundled -and (Get-Content -LiteralPath $stderr -Raw) -match 'Downloading') { throw 'The full package downloaded its tools again' }
         if (!(Test-Path $report)) { throw ('Playback test produced no report: '+$name+'; exit '+$app.ExitCode+'; '+(Get-Content -LiteralPath $stderr -Raw)) }
         Copy-Item -LiteralPath $report -Destination (Join-Path $Reports ($name+'.json'))
         $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
@@ -66,7 +66,11 @@ try {
         if ($result.sample_rate -le 0 -or $result.position_after_resume -le 0) { throw 'No decoded audio advanced' }
         Write-Output ('PASS '+$name+': backend='+$result.audio_backend+'; sample_rate='+$result.sample_rate+'; checks='+($result.checks -join ','))
     }
-    Write-Output ('PASS: extracted Windows package plays audio with system-only PATH; reports: '+$Reports)
+    foreach ($tool in @('mpv','yt-dlp','ffmpeg','ffprobe','deno')) {
+        if (!(Test-Path (Join-Path $work ('YTDugem\tools\'+$tool+'.exe')))) { throw ('The tools download left out '+$tool) }
+    }
+    $how = if ($bundled) { 'with its bundled tools' } else { 'after downloading its tools' }
+    Write-Output ('PASS: extracted Windows package plays audio '+$how+' with system-only PATH; reports: '+$Reports)
 } finally {
     foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key,$saved[$key],'Process') }
     if (Test-Path $work) { Remove-Item -LiteralPath $work -Recurse -Force }

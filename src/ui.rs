@@ -39,6 +39,7 @@ mod sheet_menu;
 mod sheet_output;
 mod sheet_queue;
 mod stats_page;
+mod tool_setup;
 #[cfg(test)]
 mod ui_tests;
 mod updater;
@@ -244,6 +245,7 @@ enum Event {
     ArtistResults(u64, Result<Vec<ShelfItem>, String>),
     PlaylistResults(u64, Result<Vec<ShelfItem>, String>),
     Update(updater::UpdateEvent),
+    Tools(tool_setup::ToolEvent),
     /// SponsorBlock non-music segments of (track key); an error means none are skipped.
     Segments(String, Result<Vec<services::sponsorblock::Segment>, String>),
 }
@@ -471,6 +473,7 @@ pub struct YTDugem {
     eat_slash: bool,
     playlist_files: playlist_files::PlaylistFiles,
     updates: updater::Updates,
+    tool_setup: tool_setup::ToolSetup,
     stats: stats_page::Stats,
     /// Registers plays in the signed-in account's YouTube Music history.
     history: services::history::Reporter,
@@ -796,6 +799,7 @@ impl YTDugem {
             eat_slash: false,
             playlist_files: Default::default(),
             updates: Default::default(),
+            tool_setup: Default::default(),
             stats,
             history: Default::default(),
             search_box: Default::default(),
@@ -900,6 +904,7 @@ impl YTDugem {
             || self.confirm_sign_out
             || self.playlist_files.export.is_some()
             || (self.updates.available.is_some() && self.updates.prompt)
+            || !self.tool_setup.missing.is_empty()
     }
     fn navigate(&mut self, page: Page) {
         if self.page != page {
@@ -4949,6 +4954,7 @@ impl YTDugem {
                     }
                 }
                 Event::Update(e) => self.update_event(ctx, e),
+                Event::Tools(e) => self.tool_event(e),
                 // A failed lookup just means nothing is skipped.
                 Event::Segments(key, Ok(segments)) => self.skipper.set(&key, segments),
                 _ => {}
@@ -6879,6 +6885,7 @@ impl YTDugem {
         self.sign_out_dialog(ctx);
         self.playlist_files_step(ctx);
         self.update_dialog(ctx);
+        self.tool_setup_dialog(ctx);
         self.screenshot_step(ctx);
         self.show_toasts(ctx);
     }

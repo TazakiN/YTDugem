@@ -57,10 +57,12 @@ Name: "{autodesktop}\YTDugem"; Filename: "{app}\YTDugem.exe"; Tasks: desktopicon
 [Run]
 Filename: "{app}\YTDugem.exe"; Description: "{cm:LaunchProgram,YTDugem}"; Flags: nowait postinstall skipifsilent
 
-; An in-app update may add files the installer never recorded. The library and sign-in live in
-; the user's application-data folder and are kept.
+; An in-app update may add files the installer never recorded, and the app downloads its tools
+; (src/tools.rs). The library and sign-in live in the user's application-data folder and are kept.
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\.update"
+Type: filesandordirs; Name: "{app}\.tools-download"
 Type: filesandordirs; Name: "{app}\tools"
+Type: files; Name: "{app}\runtime-sources.json"
 Type: filesandordirs; Name: "{app}\third-party"
 Type: filesandordirs; Name: "{app}\source"

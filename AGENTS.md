@@ -23,6 +23,7 @@
 - `src/ui.rs`: native egui/eframe interface and background work.
 - `src/player.rs`: mpv process management, IPC, controls, and audio status.
 - `src/runtime.rs`: runtime discovery through the `tools` folder beside the executable.
+- `src/tools.rs` and `src/ui/tool_setup.rs`: first-start download of the pinned tools from their own GitHub releases.
 - `src/services.rs`: YouTube Music search, local imports, lyrics, and downloads.
 - `src/store.rs`: music library persistence, backups, and inter-instance locking.
 - `src/model.rs`: shared data models.
@@ -72,8 +73,7 @@ Linux GUI smoke test: `python3 scripts/gui-smoke.py`; requires Xvfb, xauth, xdot
 
 ## Windows and Distribution
 
-- Distribute the complete portable ZIP, **not just the `.exe`**. Keep the `tools` folder beside `YTDugem.exe`.
-- Bundled runtime tools: mpv, yt-dlp, FFmpeg, ffprobe, and Deno. Do not rely on tools installed on the developer's machine or its `PATH`.
+- Releases carry the app alone, plus a full ZIP (`YTDugem-windows-x86_64-full.zip`) with the tools for offline use. Without them, on first start the app downloads its runtime tools (mpv, yt-dlp, FFmpeg, ffprobe, and Deno) from each project's GitHub release into the `tools` folder beside `YTDugem.exe`, at the versions pinned in `scripts/runtime-tools.json`. Do not rely on tools installed on the developer's machine or its `PATH`.
 - Package with `python scripts/package-windows.py` after building for Windows; use 7zip or native Windows `tar` with 7z support. Preserve SHA-256 verification of runtime downloads.
 - After changing runtime discovery, IPC, playback, or packaging, test the actual ZIP that will be delivered to users (`cargo xtask package`, then `cargo xtask smoke`, then `cargo xtask smoke --playback --online --real-audio`), or run the scripts directly:
 
@@ -84,7 +84,7 @@ powershell -NoProfile -File scripts/windows-playback-smoke.ps1
 powershell -NoProfile -File scripts/windows-playback-smoke.ps1 -Online -RealAudio
 ```
 
-- Playback tests extract the ZIP into a fresh folder, restrict `PATH` to system directories, and check decoding, audio output, pause, seek, volume, speed, resume, and stop.
+- Playback tests extract the ZIP into a fresh folder, restrict `PATH` to system directories, let it download its tools, and check decoding, audio output, pause, seek, volume, speed, resume, and stop.
 - Null mode verifies playback without speakers; do not present it as proof of real audio output. The `-RealAudio` mode must use a non-null backend.
 - Report commands, results, and verification limits honestly. Successfully building for Windows from Linux does not prove that Windows playback works.
 - Never use a personal browser profile or account in automated tests. Real Google sign-in requires the user's interactive verification; do not request cookies in chat or commit credentials.
