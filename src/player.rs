@@ -344,6 +344,7 @@ pub struct Player {
     next_command_id: u64,
     last_error: Option<String>,
     missing_device: Option<String>,
+    ipc_lost_at: Option<Instant>,
 }
 
 impl Player {
@@ -360,6 +361,7 @@ impl Player {
             next_command_id: 1,
             last_error: None,
             missing_device: None,
+            ipc_lost_at: None,
         }
     }
 
@@ -525,6 +527,7 @@ impl Player {
                     "starting mpv (install mpv or set BITCHORD_MPV)".into()
                 }
             })?;
+        end_with_this_process(&child);
         self.child = Some(child);
         self.cookie_file = cookies;
         // Fresh Windows runtime binaries may be scanned by antivirus before startup.
@@ -714,10 +717,8 @@ impl Player {
                     }
                 }
                 Some(Ok(Err(_))) | Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                    if !self.status.ended {
-                        self.status.errored = true;
-                    }
                     self.events = None;
+                    self.ipc_lost_at.get_or_insert_with(Instant::now);
                     break;
                 }
                 Some(Err(mpsc::TryRecvError::Empty)) | None => break,
@@ -735,6 +736,13 @@ impl Player {
             self.cookie_file = None;
             self.commands = None;
             self.events = None;
+            self.ipc_lost_at = None;
+        } else if !self.status.ended
+            && self
+                .ipc_lost_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            self.status.errored = true;
         }
         Some(self.status)
     }
@@ -742,6 +750,7 @@ impl Player {
     pub fn stop(&mut self) {
         self.commands = None;
         self.events = None;
+        self.ipc_lost_at = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1758,5 +1767,33 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
         }
         p.stop();
+    }
+
+    #[test]
+    fn clean_exit_after_ipc_disconnect_is_ended_not_errored() {
+        let mut p = Player::new();
+        let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>();
+        drop(tx);
+        p.events = Some(rx);
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let child = Command::new("true").spawn().unwrap();
+        p.child = Some(child);
+        let until = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(s) = p.poll() {
+                if s.ended || s.errored {
+                    break s;
+                }
+            }
+            assert!(Instant::now() < until, "child did not exit");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.ended);
+        assert!(!status.errored);
     }
 }

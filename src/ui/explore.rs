@@ -430,7 +430,7 @@ fn mood_tile(ui: &mut egui::Ui, item: &MoodGenre, size: Vec2) -> egui::Response 
         };
         // egui has no duotone filter; multiplying by the highlight tints the cover the same way.
         web_image(artwork_at(url, px))
-            .uv(cover_uv(art.size()))
+            .uv(cover_uv(Vec2::splat(1.0), art.size()))
             .tint(tone.highlight)
             .corner_radius(corners)
             .paint_at(ui, art);
@@ -490,17 +490,6 @@ fn page_button(ui: &mut egui::Ui, icon: Icon, label: &str, width: f32) -> egui::
         WHITE,
     );
     response
-}
-
-/// The centre of a square cover cropped to a box of `size`, in texture coordinates.
-fn cover_uv(size: Vec2) -> Rect {
-    let aspect = size.x / size.y.max(1.0);
-    let (w, h) = if aspect >= 1.0 {
-        (1.0, 1.0 / aspect)
-    } else {
-        (aspect, 1.0)
-    };
-    Rect::from_center_size(Pos2::new(0.5, 0.5), Vec2::new(w, h))
 }
 
 struct Tone {
@@ -590,12 +579,12 @@ mod tests {
 
     #[test]
     fn covers_crop_to_the_centre() {
-        let wide = cover_uv(Vec2::new(200.0, 100.0));
+        let wide = cover_uv(Vec2::splat(1.0), Vec2::new(200.0, 100.0));
         assert_eq!(
             wide,
             Rect::from_min_max(Pos2::new(0.0, 0.25), Pos2::new(1.0, 0.75))
         );
-        let tall = cover_uv(Vec2::new(50.0, 100.0));
+        let tall = cover_uv(Vec2::splat(1.0), Vec2::new(50.0, 100.0));
         assert_eq!(
             tall,
             Rect::from_min_max(Pos2::new(0.25, 0.0), Pos2::new(0.75, 1.0))

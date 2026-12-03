@@ -7,10 +7,6 @@ const SURFACE: Color32 = Color32::from_rgb(28, 28, 28);
 const CARD_ROW: f32 = 80.0;
 const SLIDE_SECONDS: f64 = 0.22;
 
-fn bold(size: f32) -> FontId {
-    FontId::new(size, egui::FontFamily::Name("bold".into()))
-}
-
 /// A circle holding a glyph, the lead of every row in the dialog.
 fn disc(ui: &egui::Ui, center: Pos2, icon: Icon, bright: bool) {
     ui.painter().circle_filled(

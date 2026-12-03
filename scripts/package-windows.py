@@ -50,8 +50,13 @@ def source_lines(tools):
     )
 
 
+def cache_path(url, digest):
+    name = url.rsplit("/", 1)[1]
+    return CACHE / f"{digest[:12]}-{name}"
+
+
 def fetch(url, digest):
-    path = CACHE / url.rsplit("/", 1)[1]
+    path = cache_path(url, digest)
     if not path.exists():
         partial = path.with_suffix(path.suffix + ".part")
         print("Downloading", path.name, flush=True)
@@ -135,6 +140,8 @@ def main():
     if binary is None:
         raise RuntimeError("Build the Windows release executable first")
     CACHE.mkdir(parents=True, exist_ok=True)
+    if TOOLS.exists():
+        shutil.rmtree(TOOLS)
     TOOLS.mkdir(parents=True, exist_ok=True)
     third_party = DIST / "third-party"
     if third_party.exists():
@@ -148,11 +155,14 @@ def main():
         archive = fetch(url, digest)
         manifest[name] = {"url": url, "sha256": digest}
         if archive.suffix == ".exe":
-            shutil.copy2(archive, TOOLS / archive.name)
-            tool_files.setdefault(name, []).append(TOOLS / archive.name)
+            target_name = entry["asset"]
+            shutil.copy2(archive, TOOLS / target_name)
+            tool_files.setdefault(name, []).append(TOOLS / target_name)
             continue
-        extracted = CACHE / (archive.stem + "-extracted")
-        extracted.mkdir(exist_ok=True)
+        extracted = CACHE / f"{archive.stem}-extracted"
+        if extracted.exists():
+            shutil.rmtree(extracted)
+        extracted.mkdir()
         if archive.suffix == ".zip":
             with zipfile.ZipFile(archive) as source:
                 source.extractall(extracted)

@@ -1,5 +1,7 @@
 //! Filter and sort for the Local music, History and local playlist lists (a YTDugem addition).
 use super::*;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SortKey {
@@ -20,23 +22,56 @@ struct ListView {
     sort: SortKey,
 }
 
-/// Case-insensitive match of every word of `query` against title, artist or album.
-pub(super) fn matches(track: &Track, query: &str) -> bool {
+/// Cached filtered/sorted result for a list view so repeated passes in the same or subsequent
+/// frames (e.g. `as_shown`, `filtered_track_list`, and Liquid Glass's twin pass) do not re-sort.
+#[derive(Clone)]
+struct ListCache {
+    fingerprint: u64,
+    query: String,
+    sort: SortKey,
+    tracks: Arc<Vec<Track>>,
+}
+
+fn tracks_fingerprint(tracks: &[Track]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tracks.len().hash(&mut h);
+    for t in tracks {
+        t.id.hash(&mut h);
+        t.source.hash(&mut h);
+        t.title.hash(&mut h);
+        t.artist.hash(&mut h);
+        t.album.hash(&mut h);
+        t.duration.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn matches_words(track: &Track, words: &[String]) -> bool {
+    if words.is_empty() {
+        return true;
+    }
     let haystack = format!("{}\n{}\n{}", track.title, track.artist, track.album).to_lowercase();
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .all(|word| haystack.contains(word))
+    words.iter().all(|word| haystack.contains(word.as_str()))
 }
 
 /// The tracks that match `query`, in `sort` order. Sorting is stable, so equal entries keep
 /// the list's own order; unknown durations sort last.
 pub(super) fn filter_sort(tracks: &[Track], query: &str, sort: SortKey) -> Vec<Track> {
-    let mut out: Vec<Track> = tracks
-        .iter()
-        .filter(|t| matches(t, query))
-        .cloned()
+    let words: Vec<String> = query
+        .trim()
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
         .collect();
+    let mut out: Vec<Track> = if words.is_empty() {
+        tracks.to_vec()
+    } else {
+        tracks
+            .iter()
+            .filter(|t| matches_words(t, &words))
+            .cloned()
+            .collect()
+    };
     let fold = |s: &str| s.to_lowercase();
     match sort {
         SortKey::Default => {}
@@ -61,13 +96,46 @@ fn list_view_id(origin: &str) -> egui::Id {
     egui::Id::unique(("list-view", origin))
 }
 
+fn list_cache_id(origin: &str) -> egui::Id {
+    egui::Id::unique(("list-cache", origin))
+}
+
+fn cached_filter_sort(
+    ctx: &egui::Context,
+    tracks: &[Track],
+    origin: &str,
+    query: &str,
+    sort: SortKey,
+) -> Arc<Vec<Track>> {
+    let fingerprint = tracks_fingerprint(tracks);
+    let cache_id = list_cache_id(origin);
+    if let Some(cached) = ctx.data(|d| d.get_temp::<ListCache>(cache_id)) {
+        if cached.fingerprint == fingerprint && cached.query == query && cached.sort == sort {
+            return cached.tracks;
+        }
+    }
+    let result = Arc::new(filter_sort(tracks, query, sort));
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            ListCache {
+                fingerprint,
+                query: query.to_owned(),
+                sort,
+                tracks: Arc::clone(&result),
+            },
+        );
+    });
+    result
+}
+
 /// `tracks` as the list named `origin` shows them, with its filter and sort, so Play, Shuffle
 /// and Ctrl+Enter act on what is on screen.
 pub(super) fn as_shown(ctx: &egui::Context, tracks: &[Track], origin: &str) -> Vec<Track> {
     let view: ListView = ctx
         .data(|d| d.get_temp(list_view_id(origin)))
         .unwrap_or_default();
-    filter_sort(tracks, &view.query, view.sort)
+    (*cached_filter_sort(ctx, tracks, origin, &view.query, view.sort)).clone()
 }
 
 impl YTDugem {
@@ -134,7 +202,7 @@ impl YTDugem {
                 .labelled_by(sort_label.id);
         });
         ui.add_space(10.0);
-        let shown = filter_sort(tracks, &view.query, view.sort);
+        let shown = cached_filter_sort(ui.ctx(), tracks, origin, &view.query, view.sort);
         let empty = shown.is_empty();
         ui.data_mut(|d| d.insert_temp(id, view));
         if empty {
@@ -142,7 +210,7 @@ impl YTDugem {
             ui.label(RichText::new("No songs match the filter").color(MUTED));
             return;
         }
-        self.track_list_with(ui, shown, origin, header, 0);
+        self.track_list_with(ui, (*shown).clone(), origin, header, 0);
     }
 }
 
@@ -193,5 +261,23 @@ mod tests {
         assert_eq!(titles(&sort(SortKey::Title)), ["A", "b", "c"]);
         assert_eq!(titles(&sort(SortKey::Artist)), ["c", "A", "b"]);
         assert_eq!(titles(&sort(SortKey::Duration)), ["c", "b", "A"]);
+    }
+
+    #[test]
+    fn cached_filter_sort_reuses_result_and_invalidates_on_change() {
+        let ctx = egui::Context::default();
+        let list = [track("b", "Zed", "", 200.0), track("A", "Abe", "", 100.0)];
+        let first = cached_filter_sort(&ctx, &list, "Local music", "", SortKey::Title);
+        let second = cached_filter_sort(&ctx, &list, "Local music", "", SortKey::Title);
+        assert!(Arc::ptr_eq(&first, &second), "identical inputs hit cache");
+        assert_eq!(titles(&first), ["A", "b"]);
+
+        let filtered = cached_filter_sort(&ctx, &list, "Local music", "zed", SortKey::Title);
+        assert!(!Arc::ptr_eq(&first, &filtered));
+        assert_eq!(titles(&filtered), ["b"]);
+
+        let updated = [track("c", "Mid", "", 150.0)];
+        let after_edit = cached_filter_sort(&ctx, &updated, "Local music", "", SortKey::Title);
+        assert_eq!(titles(&after_edit), ["c"]);
     }
 }

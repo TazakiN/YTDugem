@@ -24,7 +24,7 @@ egui-phosphor = { version = "=0.14.0", default-features = false, features = ["re
 egui_extras = { version = "0.37", default-features = false, features = ["image"] }
 # Toast notifications for sign-in, downloads and errors (targets egui 0.37).
 egui-notify = "0.24.0"
-skrifa = "0.50"
+skrifa = "0.44"
 # Liquid Glass surfaces: live backdrop blur with edge refraction (egui-wgpu paint callbacks).
 egui_glass = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
@@ -55,7 +55,7 @@ raw-window-handle = "0.6"
 # Windows notification-area icon and its menu (upstream `DesktopTrayMenu`).
 tray-icon = { version = "=0.26.1", default-features = false }
 # Rasterizes the tray menu's Phosphor icons; already built for epaint's glyphs.
-vello_cpu = { version = "0.4", default-features = false, features = ["std", "u8_pipeline"] }
+vello_cpu = { version = "0.2", default-features = false, features = ["std", "u8_pipeline"] }
 # Close-to-tray: drop the taskbar button while the window stays (minimized) alive.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security_Credentials", "Win32_System_Time", "Win32_UI_WindowsAndMessaging"] }
 

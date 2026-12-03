@@ -335,7 +335,7 @@ fn worker(
     let mut connection: Option<ipc::Pipe> = None;
     let mut sent = None;
     let mut retry = Instant::now();
-    let mut last_send = Instant::now() - Duration::from_secs(20);
+    let mut last_send: Option<Instant> = None;
     let mut nonce = 0u64;
     while !shutdown.load(Ordering::Relaxed) {
         let desired = latest.lock().unwrap().clone();
@@ -352,7 +352,7 @@ fn worker(
             }
             retry = Instant::now() + Duration::from_secs(2);
             sent = None;
-            last_send = Instant::now() - Duration::from_secs(20);
+            last_send = None;
         }
         if let Some(pipe) = connection.as_mut() {
             if let Err(error) = pipe.events(&shutdown) {
@@ -363,16 +363,14 @@ fn worker(
         }
         if let Some(pipe) = connection.as_mut() {
             // Clear/first publication is immediate; edits are coalesced to at most once/2s.
-            if (desired != sent || last_send.elapsed() >= Duration::from_secs(15))
-                && (desired.is_none()
-                    || sent.is_none()
-                    || last_send.elapsed() >= Duration::from_secs(2))
-            {
+            let periodic = last_send.is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+            let coalesced = last_send.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+            if (desired != sent || periodic) && (desired.is_none() || sent.is_none() || coalesced) {
                 nonce += 1;
                 match pipe.activity(&desired, nonce, &shutdown) {
                     Ok(()) => {
                         sent = desired.clone();
-                        last_send = Instant::now();
+                        last_send = Some(Instant::now());
                         *status.lock().unwrap() = if desired.is_some() {
                             Status::Connected
                         } else {

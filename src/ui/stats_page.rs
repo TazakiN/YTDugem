@@ -74,8 +74,11 @@ impl Stats {
         self.unsaved_since.get_or_insert_with(Instant::now);
     }
     /// Write the log: in the background, or now (on exit). Errors are returned, not shown.
+    /// Waiting writes whatever revision is not on disk yet, so plays handed to a background
+    /// save that failed, or that the exiting process would cut off, are not lost.
     fn save(&mut self, wait: bool, tx: &Sender<Event>) {
-        if self.error.is_some() || self.unsaved_since.take().is_none() {
+        let pending = self.unsaved_since.take().is_some();
+        if self.error.is_some() || !(pending || wait) {
             return;
         }
         let log = StatsLog {
@@ -712,5 +715,52 @@ mod tests {
         assert_eq!(listening_time(3.0 * 3600.0 + 5.0 * 60.0), "3 h 5 min");
         assert_eq!(plays(1), "1 play");
         assert_eq!(plays(3), "3 plays");
+    }
+
+    /// Stats for a library in a fresh temp dir, with one recorded play.
+    fn temp_stats(name: &str) -> (PathBuf, Stats) {
+        let dir = std::env::temp_dir().join(format!("ytdugem-stats-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut stats = Stats::load(&dir.join("library.json"));
+        stats.log.events.push(PlayEvent {
+            track: Track::default(),
+            at: stats::now(),
+            listened: 60.0,
+        });
+        stats.changed();
+        (dir, stats)
+    }
+
+    #[test]
+    fn the_exit_flush_writes_plays_a_failed_save_left() {
+        let (dir, mut stats) = temp_stats("failed");
+        // Handed to a background save that failed, so nothing is marked unsaved any more.
+        stats.unsaved_since = None;
+        stats.save(true, &mpsc::channel().0);
+        assert_eq!(StatsLog::load(&stats.path).unwrap().events.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_exit_flush_waits_for_and_follows_a_pending_save() {
+        let (dir, mut stats) = temp_stats("pending");
+        let tx = mpsc::channel().0;
+        // Hold the writer lock as an in-flight save would, then queue a background save.
+        let written = stats.written.clone();
+        let guard = written.lock().unwrap();
+        stats.save(false, &tx);
+        stats.log.events.push(PlayEvent {
+            track: Track::default(),
+            at: stats::now(),
+            listened: 30.0,
+        });
+        stats.changed();
+        stats.unsaved_since = None;
+        drop(guard);
+        stats.save(true, &tx);
+        assert_eq!(StatsLog::load(&stats.path).unwrap().events.len(), 2);
+        assert_eq!(*stats.written.lock().unwrap(), stats.revision);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

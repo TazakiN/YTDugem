@@ -5,7 +5,7 @@
 //! YouTube only returns those URLs when the request quotes the current web player's
 //! `signatureTimestamp`.
 
-use super::{client, send_innertube, valid_video_id};
+use super::{client, is_video_id, read_bounded, send_innertube};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -95,7 +95,7 @@ impl Reporter {
             let _ = play.positions.send(position);
             return;
         }
-        if !audible || !valid_video_id(video_id) {
+        if !audible || !is_video_id(video_id) {
             return;
         }
         // Read before the session, so a sign-in change in between ends the play, not misses it.
@@ -133,6 +133,53 @@ fn still_current(generation: u64) -> bool {
     crate::auth::generation() == generation
 }
 
+/// Whether a play is still worth registering: its sign-in is current and the GUI has not hung
+/// up on it (a skipped track). Positions queued meanwhile are drained into `last`.
+fn play_is_live(current: &dyn Fn() -> bool, positions: &Receiver<u64>, last: &mut u64) -> bool {
+    if !current() {
+        return false;
+    }
+    loop {
+        match positions.try_recv() {
+            Ok(position) => *last = position,
+            Err(mpsc::TryRecvError::Empty) => return true,
+            Err(mpsc::TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+/// Opens a play with retries. `None` when YouTube offers no tracking, every attempt failed, or
+/// the play went stale (sign-out, skipped track) before or while `open` ran: nothing may be sent
+/// for it then.
+fn open_play(
+    video_id: &str,
+    current: &dyn Fn() -> bool,
+    positions: &Receiver<u64>,
+    last: &mut u64,
+    retry_delay: Duration,
+    open: &mut dyn FnMut() -> Result<Option<Tracking>>,
+) -> Option<Tracking> {
+    let mut tracking = None;
+    for attempt in 1..=OPEN_ATTEMPTS {
+        if !play_is_live(current, positions, last) {
+            return None;
+        }
+        match open() {
+            Ok(t) => {
+                tracking = t;
+                break;
+            }
+            Err(e) => {
+                eprintln!("YTDugem: history: registering {video_id} failed (attempt {attempt}/{OPEN_ATTEMPTS}): {e:#}");
+                if attempt < OPEN_ATTEMPTS {
+                    std::thread::sleep(retry_delay);
+                }
+            }
+        }
+    }
+    tracking.filter(|_| play_is_live(current, positions, last))
+}
+
 /// One play from start to end: open it, then report the positions sent until the GUI hangs up
 /// or the sign-in it was opened under (`generation`) ends.
 fn report(
@@ -141,35 +188,24 @@ fn report(
     generation: u64,
     positions: Receiver<u64>,
 ) {
-    let mut tracking = None;
-    for attempt in 1..=OPEN_ATTEMPTS {
-        match open(video_id, session) {
-            Ok(t) => {
-                tracking = t;
-                break;
-            }
-            Err(e) => {
-                eprintln!("YTDugem: history: registering {video_id} failed (attempt {attempt}/{OPEN_ATTEMPTS}): {e:#}");
-                if attempt < OPEN_ATTEMPTS {
-                    std::thread::sleep(OPEN_RETRY_DELAY);
-                }
-            }
-        }
-    }
-    let Some(tracking) = tracking else {
+    let current = || still_current(generation);
+    let mut last = 0;
+    let Some(tracking) = open_play(
+        video_id,
+        &current,
+        &positions,
+        &mut last,
+        OPEN_RETRY_DELAY,
+        &mut || open(video_id, session),
+    ) else {
         return;
     };
-    let current = || still_current(generation);
-    if !current() {
-        return;
-    }
     let cpn = new_cpn();
     if let Err(e) = ping(session, &tracking.playback, &cpn, None) {
         eprintln!("YTDugem: history: playback ping for {video_id} failed: {e:#}");
         return;
     }
     let mut reports = Reports::default();
-    let mut last = 0;
     for position in positions {
         last = position;
         for due in reports.advance(&tracking, position) {
@@ -324,6 +360,8 @@ fn new_cpn() -> String {
 }
 
 static SIGNATURE_TIMESTAMP: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+/// Cap for the player's `base.js`.
+const PLAYER_JS_LIMIT: usize = 8 * 1024 * 1024;
 
 /// The current web player's `signatureTimestamp`, as NewPipe (upstream's resolver) finds it:
 /// the player id from the iframe API script, then the number in that player's `base.js`.
@@ -332,19 +370,24 @@ fn signature_timestamp() -> Result<u64> {
         return Ok(sts);
     }
     let client = client()?;
-    let api = client
-        .get("https://www.youtube.com/iframe_api")
-        .send()?
-        .error_for_status()?
-        .text()?;
+    let api = read_bounded(
+        client
+            .get("https://www.youtube.com/iframe_api")
+            .send()?
+            .error_for_status()?,
+        super::SMALL_RESPONSE_LIMIT,
+    )?;
     let player = player_id(&api).ok_or_else(|| anyhow!("no player id in the iframe API"))?;
-    let js = client
-        .get(format!(
-            "https://www.youtube.com/s/player/{player}/player_ias.vflset/en_US/base.js"
-        ))
-        .send()?
-        .error_for_status()?
-        .text()?;
+    // The player script is a few MiB, well past the cap for the small APIs.
+    let js = read_bounded(
+        client
+            .get(format!(
+                "https://www.youtube.com/s/player/{player}/player_ias.vflset/en_US/base.js"
+            ))
+            .send()?
+            .error_for_status()?,
+        PLAYER_JS_LIMIT,
+    )?;
     let sts = parse_signature_timestamp(&js)
         .ok_or_else(|| anyhow!("no signatureTimestamp in player {player}"))?;
     if let Ok(mut slot) = SIGNATURE_TIMESTAMP.lock() {
@@ -439,6 +482,106 @@ mod tests {
         let now = crate::auth::generation();
         assert!(still_current(now));
         assert!(!still_current(now + 1));
+    }
+
+    #[test]
+    fn open_play_aborts_after_sign_out_without_retrying() {
+        let (tx, rx) = mpsc::channel::<u64>();
+        let signed_in = std::cell::Cell::new(true);
+        let calls = std::cell::Cell::new(0);
+        let mut last = 0;
+        let got = open_play(
+            "abcdefghijk",
+            &|| signed_in.get(),
+            &rx,
+            &mut last,
+            Duration::ZERO,
+            &mut || {
+                calls.set(calls.get() + 1);
+                signed_in.set(false);
+                bail!("offline")
+            },
+        );
+        assert!(got.is_none());
+        assert_eq!(calls.get(), 1, "no retry after the sign-out");
+        // A sign-out during a successful open drops the result too.
+        signed_in.set(true);
+        let got = open_play(
+            "abcdefghijk",
+            &|| signed_in.get(),
+            &rx,
+            &mut last,
+            Duration::ZERO,
+            &mut || {
+                signed_in.set(false);
+                Ok(Some(tracking()))
+            },
+        );
+        assert!(got.is_none());
+        drop(tx);
+    }
+
+    #[test]
+    fn open_play_aborts_when_the_track_was_skipped() {
+        // Skipped before opening: open is never called.
+        let (tx, rx) = mpsc::channel::<u64>();
+        drop(tx);
+        let mut last = 0;
+        let mut called = false;
+        let got = open_play(
+            "abcdefghijk",
+            &|| true,
+            &rx,
+            &mut last,
+            Duration::ZERO,
+            &mut || {
+                called = true;
+                Ok(Some(tracking()))
+            },
+        );
+        assert!(got.is_none() && !called);
+
+        // Skipped while open was in flight: its tracking is discarded, so no ping follows.
+        let (tx, rx) = mpsc::channel::<u64>();
+        let mut tx = Some(tx);
+        let got = open_play(
+            "abcdefghijk",
+            &|| true,
+            &rx,
+            &mut last,
+            Duration::ZERO,
+            &mut || {
+                tx.take();
+                Ok(Some(tracking()))
+            },
+        );
+        assert!(got.is_none());
+    }
+
+    #[test]
+    fn open_play_retries_and_keeps_queued_positions() {
+        let (tx, rx) = mpsc::channel::<u64>();
+        tx.send(3).unwrap();
+        tx.send(7).unwrap();
+        let mut last = 0;
+        let mut calls = 0;
+        let got = open_play(
+            "abcdefghijk",
+            &|| true,
+            &rx,
+            &mut last,
+            Duration::ZERO,
+            &mut || {
+                calls += 1;
+                if calls < 2 {
+                    bail!("transient")
+                }
+                Ok(Some(tracking()))
+            },
+        );
+        assert_eq!(got, Some(tracking()));
+        assert_eq!((calls, last), (2, 7));
+        drop(tx);
     }
 
     #[test]

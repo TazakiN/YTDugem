@@ -115,6 +115,12 @@ class PackageWindowsTests(unittest.TestCase):
             self.assertRegex(entry["asset"], f"^{entry['asset_pattern']}$")
         package.source_lines(tools)
 
+    def test_cache_path_includes_digest_so_unversioned_assets_do_not_collide(self):
+        a = package.cache_path("https://github.com/yt-dlp/yt-dlp/releases/download/1/yt-dlp.exe", "a" * 64)
+        b = package.cache_path("https://github.com/yt-dlp/yt-dlp/releases/download/2/yt-dlp.exe", "b" * 64)
+        self.assertNotEqual(a, b)
+        self.assertTrue(a.name.endswith("-yt-dlp.exe"))
+
 
 if __name__ == "__main__":
     unittest.main()

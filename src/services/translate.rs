@@ -45,7 +45,6 @@ pub enum Translation {
     SameLanguage(String),
 }
 
-#[allow(dead_code)] // used by the player sheet (in progress)
 #[derive(Clone, Debug, PartialEq)]
 pub enum Romanization {
     /// One entry per input line, same length and timing; text is the romanized pronunciation.
@@ -78,7 +77,7 @@ fn post_batch(
     dt: &str,
     payload: &str,
 ) -> Result<String> {
-    Ok(client
+    let response = client
         .post(ENDPOINT)
         .header("Accept", "application/json")
         .form(&[
@@ -89,8 +88,8 @@ fn post_batch(
             ("q", payload),
         ])
         .send()?
-        .error_for_status()?
-        .text()?)
+        .error_for_status()?;
+    super::read_bounded(response, super::SMALL_RESPONSE_LIMIT)
 }
 
 pub fn translate(lines: &[LyricLine], target: &str) -> Result<Translation> {
@@ -158,7 +157,6 @@ fn payload(batch: &[usize], lines: &[LyricLine]) -> String {
     out
 }
 
-#[allow(dead_code)] // used by the player sheet (in progress)
 pub fn romanize(lines: &[LyricLine]) -> Result<Romanization> {
     let slots: Vec<usize> = (0..lines.len())
         .filter(|&i| !lines[i].text.trim().is_empty())

@@ -165,7 +165,25 @@ fn send_innertube(
 ) -> Result<(reqwest::StatusCode, Value)> {
     let response = innertube_request(endpoint, body, session)?.send()?;
     let status = response.status();
-    Ok((status, response.json().unwrap_or(Value::Null)))
+    let body = read_bounded(response, YOUTUBE_JSON_LIMIT).unwrap_or_default();
+    Ok((status, serde_json::from_str(&body).unwrap_or(Value::Null)))
+}
+
+const YOUTUBE_JSON_LIMIT: usize = 8 * 1024 * 1024;
+/// Cap for the small JSON/text APIs (SponsorBlock, translate, history).
+pub(crate) const SMALL_RESPONSE_LIMIT: usize = 1024 * 1024;
+
+/// Reads at most `max_bytes` of a response body as text (lossy UTF-8), failing when it is longer.
+pub(crate) fn read_bounded(mut response: impl Read, max_bytes: usize) -> Result<String> {
+    let mut bytes = Vec::new();
+    (&mut response)
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("Could not read the HTTP response")?;
+    if bytes.len() > max_bytes {
+        bail!("HTTP response exceeds {max_bytes} bytes");
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The user agent for YouTube's media servers, as a desktop browser sends it.
@@ -189,14 +207,16 @@ fn visitor_data(client: &reqwest::blocking::Client) -> Result<String> {
     let body = json!({"context": {"client": {
         "clientName": "WEB_REMIX", "clientVersion": "1.20260601.01.00", "hl": "en", "gl": "US"
     }}});
-    let response: Value = client
-        .post("https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
-        .header("Origin", "https://music.youtube.com")
-        .header("User-Agent", BROWSER_USER_AGENT)
-        .json(&body)
-        .send()?
-        .error_for_status()?
-        .json()?;
+    let response: Value = serde_json::from_str(&read_bounded(
+        client
+            .post("https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+            .header("Origin", "https://music.youtube.com")
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .json(&body)
+            .send()?
+            .error_for_status()?,
+        YOUTUBE_JSON_LIMIT,
+    )?)?;
     let visitor = response
         .pointer("/responseContext/visitorData")
         .and_then(Value::as_str)
@@ -217,7 +237,7 @@ fn visitor_data(client: &reqwest::blocking::Client) -> Result<String> {
 /// and then refuses one the player just gave, and the UI then opens the track once more on a
 /// fresh URL, which costs less than a probe request on every track.
 pub fn audio_stream(video_id: &str) -> Result<(String, f64)> {
-    if !valid_video_id(video_id) {
+    if !is_video_id(video_id) {
         bail!("Not a YouTube video ID: {video_id}");
     }
     let client = stream_client()?;
@@ -239,18 +259,20 @@ pub fn audio_stream(video_id: &str) -> Result<(String, f64)> {
             "osVersion": "26.5.23O471",
         }},
     });
-    let response: Value = client
-        .post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
-        .header("User-Agent", VISIONOS_USER_AGENT)
-        .header("Origin", "https://music.youtube.com")
-        .header("Referer", "https://music.youtube.com/")
-        .header("X-YouTube-Client-Name", "101")
-        .header("X-YouTube-Client-Version", VISIONOS_VERSION)
-        .header("X-Goog-Visitor-Id", visitor)
-        .json(&body)
-        .send()?
-        .error_for_status()?
-        .json()?;
+    let response: Value = serde_json::from_str(&read_bounded(
+        client
+            .post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", VISIONOS_USER_AGENT)
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .header("X-YouTube-Client-Name", "101")
+            .header("X-YouTube-Client-Version", VISIONOS_VERSION)
+            .header("X-Goog-Visitor-Id", visitor)
+            .json(&body)
+            .send()?
+            .error_for_status()?,
+        YOUTUBE_JSON_LIMIT,
+    )?)?;
     parse_audio_stream(&response)
 }
 
@@ -487,7 +509,8 @@ pub(crate) fn credits(value: &Value) -> (Option<String>, Vec<ArtistRef>) {
     let line: String = group.iter().filter_map(|r| r["text"].as_str()).collect();
     (Some(line.trim().to_owned()), artists)
 }
-fn valid_video_id(id: &str) -> bool {
+/// True for an 11-character YouTube video ID.
+pub(crate) fn is_video_id(id: &str) -> bool {
     id.len() == 11
         && id
             .bytes()
@@ -502,7 +525,7 @@ fn primary_video_id(v: &Value) -> Option<&str> {
     ]
     .iter()
     .filter_map(|path| v.pointer(path).and_then(Value::as_str))
-    .find(|id| valid_video_id(id))
+    .find(|id| is_video_id(id))
 }
 fn parse_home(v: &Value) -> HomeFeed {
     let mut out = HomeFeed {
@@ -1228,7 +1251,7 @@ pub struct SongInfo {
 
 /// The rating (when signed in) and the album and artist pages of a song.
 pub fn song_info(video_id: &str) -> Result<SongInfo> {
-    if !valid_video_id(video_id) {
+    if !is_video_id(video_id) {
         bail!("Not a YouTube video ID: {video_id}");
     }
     let v = innertube_value("next", json!({"videoId": video_id, "isAudioOnly": true}))?;
@@ -1309,7 +1332,7 @@ fn collect_panel(v: &Value, out: &mut Vec<Track>) {
     match v {
         Value::Object(map) => {
             if let Some(row) = map.get("playlistPanelVideoRenderer") {
-                if let Some(id) = row["videoId"].as_str().filter(|id| valid_video_id(id)) {
+                if let Some(id) = row["videoId"].as_str().filter(|id| is_video_id(id)) {
                     let title = text(&row["title"]);
                     if !title.is_empty() {
                         let (credit, artists) = credits(&row["longBylineText"]);
@@ -1584,6 +1607,21 @@ pub(crate) fn run(command: &mut Command, timeout: Duration) -> Result<std::proce
     run_streaming(command, timeout, None, &mut |_| {})
 }
 
+/// Sends each line of `pipe` (lossy UTF-8, so a non-UTF-8 byte never aborts reading) to `tx`
+/// and returns the raw bytes read, capped at 8 MiB.
+fn pump_lines(pipe: impl Read, tx: &std::sync::mpsc::Sender<String>) -> std::io::Result<Vec<u8>> {
+    use std::io::BufRead;
+    let mut bytes = vec![];
+    let mut reader = std::io::BufReader::new(pipe.take(8 * 1024 * 1024));
+    let mut buf = Vec::new();
+    while reader.read_until(b'\n', &mut buf)? > 0 {
+        bytes.extend_from_slice(&buf);
+        let _ = tx.send(String::from_utf8_lossy(&buf).trim_end().to_owned());
+        buf.clear();
+    }
+    Ok(bytes)
+}
+
 /// As [`run`], handing each stdout line to `on_line` as it arrives; setting `cancel` kills the
 /// process.
 pub(crate) fn run_streaming(
@@ -1610,18 +1648,7 @@ pub(crate) fn run_streaming(
     // `--print` makes it quiet).
     let (lines_tx, lines) = std::sync::mpsc::channel::<String>();
     let read = |pipe: Box<dyn Read + Send>, tx: std::sync::mpsc::Sender<String>| {
-        thread::spawn(move || {
-            use std::io::BufRead;
-            let mut bytes = vec![];
-            let mut reader = std::io::BufReader::new(pipe.take(8 * 1024 * 1024));
-            let mut line = String::new();
-            while reader.read_line(&mut line)? > 0 {
-                bytes.extend_from_slice(line.as_bytes());
-                let _ = tx.send(line.trim_end().to_owned());
-                line.clear();
-            }
-            Ok::<_, std::io::Error>(bytes)
-        })
+        thread::spawn(move || pump_lines(pipe, &tx))
     };
     let out = read(Box::new(stdout), lines_tx.clone());
     let err = read(Box::new(stderr), lines_tx);
@@ -1755,62 +1782,6 @@ pub fn import_local(path: &Path) -> Result<Vec<Track>> {
         });
     }
     Ok(tracks)
-}
-
-#[allow(dead_code)] // Public compatibility entry point retained for existing callers.
-pub fn lyrics(track: &Track) -> Result<Vec<LyricLine>> {
-    Ok(lyrics::lookup(
-        track,
-        &crate::store::lyrics_order_default(),
-        &crate::store::lyrics_order_default(),
-        Some("lrclib"),
-    )?
-    .lines)
-}
-
-#[cfg(test)]
-fn parse_lyrics(text: &str) -> Vec<LyricLine> {
-    let mut lines = vec![];
-    for line in text.lines() {
-        let mut rest = line;
-        let mut times = vec![];
-        while let Some(stamp) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
-            let Some((minutes, seconds)) = stamp
-                .0
-                .split_once(':')
-                .and_then(|(m, s)| Some((m.parse::<u32>().ok()?, s.parse::<f64>().ok()?)))
-            else {
-                break;
-            };
-            if !seconds.is_finite() || !(0.0..60.0).contains(&seconds) {
-                break;
-            }
-            times.push(f64::from(minutes) * 60.0 + seconds);
-            rest = stamp.1;
-        }
-        for time in times {
-            lines.push(LyricLine {
-                time,
-                text: rest.trim().to_owned(),
-                words: vec![],
-                background: None,
-            });
-        }
-    }
-    lines.sort_by(|a, b| a.time.total_cmp(&b.time));
-    if lines.is_empty() {
-        lines = text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| LyricLine {
-                time: 0.0,
-                text: l.to_owned(),
-                words: vec![],
-                background: None,
-            })
-            .collect();
-    }
-    lines
 }
 
 /// Download formats offered in Settings: (id, label). `best` keeps YouTube's own audio
@@ -2371,26 +2342,7 @@ mod tests {
         assert_eq!(parse_progress(r"C:\Music\song.opus"), None);
     }
     #[test]
-    fn parses_lyrics_and_rejects_invalid_timestamps() {
-        assert_eq!(
-            parse_lyrics("[00:01.20][00:02.30]hello\nworld"),
-            vec![
-                LyricLine {
-                    time: 1.2,
-                    text: "hello".into(),
-                    words: vec![],
-                    background: None,
-                },
-                LyricLine {
-                    time: 2.3,
-                    text: "hello".into(),
-                    words: vec![],
-                    background: None,
-                }
-            ]
-        );
-        assert_eq!(parse_lyrics("hello\nworld").len(), 2);
-        assert_eq!(parse_lyrics("[00:NaN]bad")[0].time, 0.0);
+    fn parses_duration_clock() {
         assert_eq!(duration("1:02:03"), 3723.0);
     }
     #[test]
@@ -2667,16 +2619,44 @@ mod tests {
     #[test]
     #[ignore = "requires internet access to LRCLIB"]
     fn live_lyrics() {
-        let lines = lyrics(&Track {
-            title: "Get Lucky".into(),
-            artist: "Daft Punk".into(),
-            duration: 369.0,
-            ..Default::default()
-        })
-        .unwrap();
+        let lines = lyrics::lookup(
+            &Track {
+                title: "Get Lucky".into(),
+                artist: "Daft Punk".into(),
+                duration: 369.0,
+                ..Default::default()
+            },
+            &crate::store::lyrics_order_default(),
+            &crate::store::lyrics_order_default(),
+            Some("lrclib"),
+        )
+        .unwrap()
+        .lines;
         assert!(!lines.is_empty());
         assert!(lines.iter().any(|line| line.time > 0.0));
         println!("LRCLIB: {} timed lyric lines", lines.len());
+    }
+    #[test]
+    fn pump_lines_survives_non_utf8_output() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let raw = b"ok\n\xff\xfe bad\nlast".to_vec();
+        let bytes = pump_lines(std::io::Cursor::new(raw.clone()), &tx).unwrap();
+        assert_eq!(bytes, raw);
+        let lines: Vec<String> = rx.try_iter().collect();
+        assert_eq!(lines, ["ok", "\u{fffd}\u{fffd} bad", "last"]);
+    }
+    #[test]
+    fn read_bounded_caps_response_size() {
+        assert_eq!(read_bounded(&b"abcd"[..], 4).unwrap(), "abcd");
+        assert!(read_bounded(&b"abcde"[..], 4).is_err());
+        assert_eq!(read_bounded(&b"a\xffb"[..], 8).unwrap(), "a\u{fffd}b");
+    }
+    #[test]
+    fn video_id_validator() {
+        assert!(is_video_id("abcdefghijk"));
+        assert!(is_video_id("a-b_c1D2e3F"));
+        assert!(!is_video_id("short"));
+        assert!(!is_video_id("abcdefghij!"));
     }
     #[test]
     fn playlist_search_keeps_only_playlist_rows() {

@@ -15,7 +15,10 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
     task::Poll,
     time::{Duration, SystemTime},
 };
@@ -23,6 +26,10 @@ use std::{
 /// The cache stays under this many bytes: least recently used files go first.
 const CAP_BYTES: u64 = 150 * 1024 * 1024;
 const WORKERS: usize = 6;
+/// A picture larger than this is refused rather than held in memory and on disk.
+const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+/// The cache folder is pruned after this many writes, so a long session stays under the cap.
+const PRUNE_EVERY: usize = 50;
 /// A temporary file this old belongs to a write that never finished.
 const STALE_TEMP: Duration = Duration::from_secs(600);
 
@@ -201,8 +208,21 @@ fn fetch(dir: &Path, uri: &str, download: Download) -> Result<Vec<u8>, String> {
         return Ok(bytes);
     }
     let bytes = download(uri)?;
-    let _ = write_cached(dir, &path, uri, &bytes);
+    if write_cached(dir, &path, uri, &bytes).is_ok() {
+        static WRITES: AtomicUsize = AtomicUsize::new(0);
+        if prune_due(&WRITES) {
+            let dir = dir.to_owned();
+            let _ = std::thread::Builder::new()
+                .name("image-cache-prune".into())
+                .spawn(move || prune(&dir, CAP_BYTES));
+        }
+    }
     Ok(bytes)
+}
+
+/// Counts one cache write; true on every [`PRUNE_EVERY`]th.
+fn prune_due(writes: &AtomicUsize) -> bool {
+    (writes.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(PRUNE_EVERY)
 }
 
 /// The bytes stored for `uri`, or `None` when the file is missing, unreadable, or belongs to
@@ -258,13 +278,25 @@ fn download(uri: &str) -> Result<Vec<u8>, String> {
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
         .map_err(|e| format!("Could not load {uri:?}: {e}"))?;
-    let bytes = response
-        .bytes()
+    let bytes = read_capped(response, MAX_IMAGE_BYTES)
         .map_err(|e| format!("Could not load {uri:?}: {e}"))?;
     if bytes.is_empty() {
         return Err(format!("Could not load {uri:?}: empty response"));
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
+}
+
+/// All of `reader`, failing once it is longer than `max` bytes.
+fn read_capped(reader: impl Read, max: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![];
+    reader
+        .take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err(format!("image is larger than {max} bytes"));
+    }
+    Ok(bytes)
 }
 
 /// Deletes the least recently used pictures until the folder holds at most `cap` bytes, and
@@ -348,6 +380,20 @@ mod tests {
         // A failed download leaves nothing behind.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_capped_refuses_oversized_images() {
+        assert_eq!(read_capped(&b"abcd"[..], 4).unwrap(), b"abcd");
+        assert!(read_capped(&b"abcde"[..], 4).is_err());
+        assert!(read_capped(&b""[..], 4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_is_due_every_fifty_writes() {
+        let writes = AtomicUsize::new(0);
+        let due: Vec<usize> = (1..=120).filter(|_| prune_due(&writes)).collect();
+        assert_eq!(due, [50, 100]);
     }
 
     #[test]

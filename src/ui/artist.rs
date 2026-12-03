@@ -5,7 +5,7 @@ use super::explore::Loadable;
 use super::*;
 use crate::model::ArtistRef;
 use services::artist::{ArtistPage, ArtistShelf, BrowseTarget, WatchTarget};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const CARD: f32 = 180.0;
 const WIDE_CARD: f32 = 300.0;
@@ -13,6 +13,8 @@ const WIDE_CARD: f32 = 300.0;
 const TOP_SONGS: usize = 8;
 /// Biography characters shown before "More".
 const ABOUT_PREVIEW: usize = 420;
+/// Maximum artist pages and "See all" grids kept in memory per session.
+const MAX_CACHED_ARTISTS: usize = 20;
 
 /// A clicked artist name: its page when the credit links one, else a name to look up.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,7 +26,9 @@ pub(super) struct ArtistLink {
 #[derive(Default)]
 pub(super) struct Artists {
     pub(super) pages: HashMap<String, Loadable<ArtistPage>>,
+    page_order: VecDeque<String>,
     grids: HashMap<BrowseTarget, (String, Loadable<Vec<ShelfItem>>)>,
+    grid_order: VecDeque<BrowseTarget>,
     /// Bumped per name lookup, so only the last click opens a page.
     lookup_request: u64,
     /// Artists matching the last search, shown above its songs.
@@ -46,6 +50,34 @@ impl Artists {
             queue_request: self.queue_request + 1,
             ..Default::default()
         };
+    }
+
+    pub(super) fn insert_page(&mut self, id: String, state: Loadable<ArtistPage>) {
+        self.page_order.retain(|k| k != &id);
+        self.page_order.push_back(id.clone());
+        self.pages.insert(id, state);
+        while self.pages.len() > MAX_CACHED_ARTISTS {
+            let Some(oldest) = self.page_order.pop_front() else {
+                break;
+            };
+            self.pages.remove(&oldest);
+        }
+    }
+
+    pub(super) fn insert_grid(
+        &mut self,
+        target: BrowseTarget,
+        entry: (String, Loadable<Vec<ShelfItem>>),
+    ) {
+        self.grid_order.retain(|k| k != &target);
+        self.grid_order.push_back(target.clone());
+        self.grids.insert(target, entry);
+        while self.grids.len() > MAX_CACHED_ARTISTS {
+            let Some(oldest) = self.grid_order.pop_front() else {
+                break;
+            };
+            self.grids.remove(&oldest);
+        }
     }
 }
 
@@ -548,8 +580,7 @@ impl YTDugem {
     }
     pub(super) fn load_artist(&mut self, browse_id: String) {
         self.artists
-            .pages
-            .insert(browse_id.clone(), Loadable::Loading);
+            .insert_page(browse_id.clone(), Loadable::Loading);
         let (epoch, tx) = (self.account_epoch, self.tx.clone());
         std::thread::spawn(move || {
             let result = services::artist::artist_page(&browse_id).map_err(err);
@@ -570,7 +601,7 @@ impl YTDugem {
             Ok(page) => Loadable::Ready(page),
             Err(e) => Loadable::Failed(e),
         };
-        self.artists.pages.insert(browse_id, state);
+        self.artists.insert_page(browse_id, state);
     }
 
     /// Opens a clicked credit: its page, or the page of the artist with exactly that name.
@@ -646,8 +677,7 @@ impl YTDugem {
         );
         if stale {
             self.artists
-                .grids
-                .insert(target.clone(), (title, Loadable::Loading));
+                .insert_grid(target.clone(), (title, Loadable::Loading));
             let tx = self.tx.clone();
             let t = target.clone();
             std::thread::spawn(move || {
@@ -690,16 +720,18 @@ impl YTDugem {
         self.artists.queue_request += 1;
         self.artists.queue_loading = true;
         let request = self.artists.queue_request;
+        let played = self.play_request;
         let origin = format!("{} · {label}", page.name);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = services::artist::watch(&target).map_err(err);
-            let _ = tx.send(Event::ArtistQueue(request, origin, result));
+            let _ = tx.send(Event::ArtistQueue(request, played, origin, result));
         });
     }
     pub(super) fn artist_queue_loaded(
         &mut self,
         request: u64,
+        played: u64,
         origin: String,
         result: Result<Vec<Track>, String>,
     ) {
@@ -707,6 +739,9 @@ impl YTDugem {
             return;
         }
         self.artists.queue_loading = false;
+        if played != self.play_request {
+            return;
+        }
         match result {
             Ok(tracks) => self.start_tracks(tracks, 0, &origin),
             Err(e) => self.toast_error(e),
@@ -717,11 +752,11 @@ impl YTDugem {
         self.artists.subscribing = true;
         // Optimistic, as upstream: the button flips now and flips back on failure.
         self.set_subscribed(browse_id, Some(subscribe));
-        let tx = self.tx.clone();
+        let (epoch, tx) = (self.account_epoch, self.tx.clone());
         let id = browse_id.to_owned();
         std::thread::spawn(move || {
             let result = services::artist::set_subscribed(&channel_id, subscribe).map_err(err);
-            let _ = tx.send(Event::ArtistSubscribed(id, subscribe, result));
+            let _ = tx.send(Event::ArtistSubscribed(epoch, id, subscribe, result));
         });
     }
     fn set_subscribed(&mut self, browse_id: &str, subscribed: Option<bool>) {
