@@ -5068,7 +5068,7 @@ dependencies = [
 
 [[package]]
 name = "ytdugem"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "aes-gcm",
  "anyhow",
