@@ -24,7 +24,7 @@ egui-phosphor = { version = "=0.14.0", default-features = false, features = ["re
 egui_extras = { version = "0.37", default-features = false, features = ["image"] }
 # Toast notifications for sign-in, downloads and errors (targets egui 0.37).
 egui-notify = "0.24.0"
-skrifa = "0.44"
+skrifa = "0.50"
 # Liquid Glass surfaces: live backdrop blur with edge refraction (egui-wgpu paint callbacks).
 egui_glass = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
