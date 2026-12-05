@@ -60,7 +60,7 @@ vello_cpu = { version = "0.2", default-features = false, features = ["std", "u8_
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security_Credentials", "Win32_System_Time", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
-egui_kittest = { version = "0.37", features = ["snapshot", "wgpu"] }
+egui_kittest = { version = "0.38", features = ["snapshot", "wgpu"] }
 
 # `cargo run` stays responsive: image decoding, egui and TLS run optimized even in debug builds.
 [profile.dev.package."*"]
