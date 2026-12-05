@@ -21,7 +21,7 @@ anyhow = "1"
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
 # Only its font bytes and glyph constants are used: it targets egui 0.36, not 0.37.
 egui-phosphor = { version = "=0.14.0", default-features = false, features = ["regular", "fill"] }
-egui_extras = { version = "0.37", default-features = false, features = ["image"] }
+egui_extras = { version = "0.38", default-features = false, features = ["image"] }
 # Toast notifications for sign-in, downloads and errors (targets egui 0.37).
 egui-notify = "0.24.0"
 skrifa = "0.44"
