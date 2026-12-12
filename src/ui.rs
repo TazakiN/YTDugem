@@ -6771,6 +6771,7 @@ fn draw_image(ui: &mut egui::Ui, url: &str, r: Rect, texture: Option<&egui::Text
     // The window's own textures are unknown to Liquid Glass's twin pass; it loads `url` instead.
     if let Some(tex) = texture.filter(|_| !live_glass::twin_pass(ui.ctx())) {
         egui::Image::new(tex)
+            .uv(cover_uv(tex.size_vec2(), r.size()))
             .fit_to_exact_size(r.size())
             .corner_radius(8.0)
             .paint_at(ui, r);
@@ -6779,10 +6780,14 @@ fn draw_image(ui: &mut egui::Ui, url: &str, r: Rect, texture: Option<&egui::Text
             .fit_to_exact_size(r.size())
             .corner_radius(8.0);
         // egui paints a failed picture as a red warning sign; it gets the plain cover instead.
-        if image.load_for_size(ui.ctx(), r.size()).is_err() {
-            placeholder_cover(ui, r);
-        } else {
-            image.paint_at(ui, r);
+        match image.load_for_size(ui.ctx(), r.size()) {
+            Err(_) => placeholder_cover(ui, r),
+            Ok(egui::load::TexturePoll::Ready { texture }) => {
+                image.uv(cover_uv(texture.size, r.size())).paint_at(ui, r);
+            }
+            Ok(egui::load::TexturePoll::Pending { .. }) => {
+                image.paint_at(ui, r);
+            }
         }
     } else {
         placeholder_cover(ui, r);
