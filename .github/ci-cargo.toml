@@ -1,0 +1,10 @@
+# CI-only Cargo overrides passed via `--config .github/ci-cargo.toml`.
+# Local development keeps Cargo.toml's `[profile.dev.package."*"] opt-level = 3`
+# so `cargo run` stays responsive, while CI skips optimizing dependencies for
+# clippy/test and drops dev debuginfo to speed up builds and shrink rust-cache.
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 0
