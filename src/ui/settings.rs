@@ -1,19 +1,188 @@
-//! Settings page (upstream `DesktopSettingsSection`s).
+//! Settings dialog (upstream `DesktopSettingsSection`s).
 use super::*;
 
 impl YTDugem {
-    /// Settings, grouped as upstream's `DesktopSettingsSection`s: titled groups of rows, each a
-    /// title and explanation on the left and its control on the right, filtered by a search box.
-    pub(super) fn settings_view(&mut self, ui: &mut egui::Ui) {
-        // Centre the 820 px column in the page: a gutter as wide as the space left beside it.
-        let gutter = ((ui.available_width() - 820.0) / 2.0).max(0.0);
-        ui.horizontal_top(|ui| {
-            ui.add_space(gutter);
-            ui.vertical(|ui| {
-                ui.set_max_width(820.0);
-                self.settings_body(ui);
+    /// Settings modal: grouped navigation and a scrollable content pane.
+    pub(super) fn settings_view(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let modal = egui::Modal::new(egui::Id::unique("settings-dialog"))
+            .backdrop_color(Color32::from_black_alpha(160))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(30, 32, 28))
+                    .stroke(Stroke::new(1.0, Color32::from_gray(58)))
+                    .corner_radius(14.0)
+                    .inner_margin(0.0)
+                    .show(ui, |ui| {
+                        ui.set_width(1000.0);
+                        ui.set_height(680.0);
+                        ui.horizontal_top(|ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(236.0, 680.0),
+                                egui::Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.add_space(20.0);
+                                    ui.add_space(4.0);
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(40, 42, 38))
+                                        .corner_radius(8.0)
+                                        .inner_margin(egui::Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let (r, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(16.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                widgets::paint(
+                                                    ui.painter(),
+                                                    Icon::Search,
+                                                    r,
+                                                    MUTED,
+                                                );
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.settings_query,
+                                                    )
+                                                    .id(settings_search_id())
+                                                    .hint_text(
+                                                        RichText::new("Search settings")
+                                                            .color(MUTED),
+                                                    )
+                                                    .frame(bare_text_frame())
+                                                    .desired_width(150.0),
+                                                );
+                                                ui.label(
+                                                    RichText::new("/").size(11.0).color(MUTED),
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(18.0);
+                                    let q = self.settings_query.trim().to_lowercase();
+                                    for (group, entries) in SETTINGS_GROUPS {
+                                        let matching: Vec<_> = entries
+                                            .iter()
+                                            .filter(|(_, label, _)| {
+                                                q.is_empty() || label.to_lowercase().contains(&q)
+                                            })
+                                            .collect();
+                                        if matching.is_empty() {
+                                            continue;
+                                        }
+                                        ui.label(
+                                            RichText::new(group.to_uppercase())
+                                                .size(11.0)
+                                                .strong()
+                                                .color(MUTED),
+                                        );
+                                        ui.add_space(5.0);
+                                        for (section, label, icon) in matching {
+                                            let selected = self.settings_section == *section;
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), 36.0),
+                                                egui::Sense::click(),
+                                            );
+                                            if selected || response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    8.0,
+                                                    if selected {
+                                                        widgets::white_alpha(22)
+                                                    } else {
+                                                        widgets::white_alpha(12)
+                                                    },
+                                                );
+                                            }
+                                            widgets::paint(
+                                                ui.painter(),
+                                                *icon,
+                                                Rect::from_min_size(
+                                                    rect.min + Vec2::new(10.0, 10.0),
+                                                    Vec2::splat(16.0),
+                                                ),
+                                                if selected { ACCENT } else { MUTED },
+                                            );
+                                            ui.painter().text(
+                                                Pos2::new(rect.left() + 36.0, rect.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                *label,
+                                                FontId::proportional(14.0),
+                                                if selected {
+                                                    WHITE
+                                                } else {
+                                                    Color32::from_gray(205)
+                                                },
+                                            );
+                                            response.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::Role::Button,
+                                                    true,
+                                                    *label,
+                                                )
+                                            });
+                                            if response.clicked() {
+                                                self.settings_section = *section;
+                                            }
+                                        }
+                                        ui.add_space(14.0);
+                                    }
+                                },
+                            );
+                            ui.separator();
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(763.0, 680.0),
+                                egui::Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(18.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Settings / {}",
+                                                if self.settings_query.trim().is_empty() {
+                                                    self.settings_section.label()
+                                                } else {
+                                                    "Search"
+                                                }
+                                            ))
+                                            .size(17.0)
+                                            .strong()
+                                            .color(WHITE),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let close = widgets::button(
+                                                    ui,
+                                                    Icon::Close,
+                                                    30.0,
+                                                    false,
+                                                    "Close settings",
+                                                );
+                                                if close.clicked() {
+                                                    self.settings_open = false;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("settings-content")
+                                        .max_height(620.0)
+                                        .show(ui, |ui| {
+                                            ui.add_space(16.0);
+                                            self.settings_body(ui);
+                                            ui.add_space(20.0);
+                                        });
+                                },
+                            );
+                        });
+                    });
             });
-        });
+        if modal.should_close() {
+            self.settings_open = false;
+        }
     }
 
     /// The Discord card's wording, after upstream's Integrations dialog. `rows[1..=6]` are
@@ -114,38 +283,18 @@ impl YTDugem {
 
     pub(super) fn settings_body(&mut self, ui: &mut egui::Ui) {
         self.load_audio_devices();
-        ui.horizontal(|ui| {
-            ui.label(heading("Settings", 26.0));
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(14.0);
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(40, 42, 38))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_gray(62)))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (r, _) =
-                                ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                            widgets::paint(ui.painter(), Icon::Search, r, MUTED);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.settings_query)
-                                    .id(settings_search_id())
-                                    .hint_text(RichText::new("Search settings").color(MUTED))
-                                    .frame(bare_text_frame())
-                                    .desired_width(220.0),
-                            );
-                        });
-                    });
-            });
-        });
-        ui.add_space(12.0);
         let query = self.settings_query.trim().to_lowercase();
         let mut shown = false;
 
         // Appearance
         let rows = ["Theme"];
-        if let Some(q) = group_query(&query, "Appearance", &rows) {
+        if let Some(q) = settings_group_query(
+            &query,
+            self.settings_section,
+            SettingsSection::Appearance,
+            "Appearance",
+            &rows,
+        ) {
             shown = true;
             settings_group(ui, "Appearance", |ui| {
                 if hit(&q, rows[0]) {
@@ -189,7 +338,13 @@ impl YTDugem {
             "YouTube Premium audio",
             "Prefer music-only version",
         ];
-        if let Some(q) = group_query(&query, "Playback", &rows) {
+        if let Some(q) = settings_group_query(
+            &query,
+            self.settings_section,
+            SettingsSection::Playback,
+            "Playback",
+            &rows,
+        ) {
             shown = true;
             settings_group(ui, "Playback", |ui| {
                 if hit(&q, rows[0]) {
@@ -320,7 +475,13 @@ impl YTDugem {
 
         // Audio output
         let rows = ["Output device", "WASAPI exclusive mode"];
-        if let Some(q) = group_query(&query, "Audio output", &rows) {
+        if let Some(q) = settings_group_query(
+            &query,
+            self.settings_section,
+            SettingsSection::AudioOutput,
+            "Audio output",
+            &rows,
+        ) {
             shown = true;
             settings_group(ui, "Audio output", |ui| {
                 if hit(&q, rows[0]) {
@@ -393,7 +554,13 @@ impl YTDugem {
             "Loudness normalization",
             "Skip silence",
         ];
-        if let Some(q) = group_query(&query, "Equalizer", &rows) {
+        if let Some(q) = settings_group_query(
+            &query,
+            self.settings_section,
+            SettingsSection::Equalizer,
+            "Equalizer",
+            &rows,
+        ) {
             shown = true;
             settings_group(ui, "Equalizer", |ui| {
                 if hit(&q, rows[0]) {
@@ -494,7 +661,13 @@ impl YTDugem {
 
         // Lyrics
         let rows = ["Lyrics lookup", "Translation language", "Providers"];
-        if let Some(q) = group_query(&query, "Lyrics", &rows) {
+        if let Some(q) = settings_group_query(
+            &query,
+            self.settings_section,
+            SettingsSection::Lyrics,
+            "Lyrics",
+            &rows,
+        ) {
             shown = true;
             settings_group(ui, "Lyrics", |ui| {
                 if hit(&q, rows[0]) {
@@ -567,7 +740,13 @@ impl YTDugem {
 
         // Downloads
         let rows = ["Download format", "Download folder"];
-        if let Some(q) = group_query(&query, "Downloads", &rows) {
+        if let Some(q) = settings_group_query(
+            &query,
+            self.settings_section,
+            SettingsSection::Downloads,
+            "Downloads",
+            &rows,
+        ) {
             shown = true;
             settings_group(ui, "Downloads", |ui| {
                 if hit(&q, rows[0]) {
@@ -629,7 +808,13 @@ impl YTDugem {
             "Preview",
             "System media controls",
         ];
-        if let Some(q) = group_query(&query, "Integrations", &rows) {
+        if let Some(q) = settings_group_query(
+            &query,
+            self.settings_section,
+            SettingsSection::Integrations,
+            "Integrations",
+            &rows,
+        ) {
             shown = true;
             settings_group(ui, "Integrations", |ui| {
                 if hit(&q, rows[0]) {
@@ -679,8 +864,10 @@ impl YTDugem {
             });
         }
 
-        shown |= self.privacy_settings(ui, &query);
-        shown |= self.about_settings(ui, &query);
+        if !query.is_empty() || self.settings_section == SettingsSection::Appearance {
+            shown |= self.privacy_settings(ui, &query);
+            shown |= self.about_settings(ui, &query);
+        }
 
         if !shown {
             ui.add_space(30.0);

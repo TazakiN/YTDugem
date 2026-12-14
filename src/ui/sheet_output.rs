@@ -249,7 +249,7 @@ impl YTDugem {
         }
         if settings {
             self.output_open = false;
-            self.navigate(Page::Settings);
+            self.settings_open = true;
         }
     }
 

@@ -82,9 +82,59 @@ enum Page {
     Artist(String),
     /// A "See all" grid of an artist shelf.
     ArtistGrid(services::artist::BrowseTarget),
-    Settings,
     /// Listening stats and the yearly Wrapped card.
     Stats,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SettingsSection {
+    #[default]
+    Appearance,
+    Playback,
+    AudioOutput,
+    Equalizer,
+    Lyrics,
+    Downloads,
+    Integrations,
+}
+
+type SettingsEntry = (SettingsSection, &'static str, Icon);
+type SettingsGroup = (&'static str, &'static [SettingsEntry]);
+
+const SETTINGS_GROUPS: &[SettingsGroup] = &[
+    (
+        "General",
+        &[(SettingsSection::Appearance, "Appearance", Icon::Settings)],
+    ),
+    (
+        "Audio & Playback",
+        &[
+            (SettingsSection::Playback, "Playback", Icon::Play),
+            (SettingsSection::AudioOutput, "Audio output", Icon::Speaker),
+            (SettingsSection::Equalizer, "Equalizer", Icon::Waveform),
+        ],
+    ),
+    (
+        "Library & Media",
+        &[
+            (SettingsSection::Lyrics, "Lyrics", Icon::Lyrics),
+            (SettingsSection::Downloads, "Downloads", Icon::Download),
+        ],
+    ),
+    (
+        "Connections",
+        &[(SettingsSection::Integrations, "Integrations", Icon::Globe)],
+    ),
+];
+
+impl SettingsSection {
+    fn label(self) -> &'static str {
+        SETTINGS_GROUPS
+            .iter()
+            .flat_map(|(_, entries)| entries.iter())
+            .find(|(section, _, _)| *section == self)
+            .map_or("Appearance", |(_, label, _)| label)
+    }
 }
 /// The browse request behind an album or playlist page.
 #[derive(Clone, Debug, PartialEq, Hash)]
@@ -119,11 +169,7 @@ fn owning_tab(page: &Page) -> Option<Page> {
         Page::History | Page::Downloads | Page::Local | Page::Playlist(_) | Page::Stats => {
             Some(Page::Library)
         }
-        Page::Search(_)
-        | Page::Collection(_)
-        | Page::Artist(_)
-        | Page::ArtistGrid(_)
-        | Page::Settings => None,
+        Page::Search(_) | Page::Collection(_) | Page::Artist(_) | Page::ArtistGrid(_) => None,
     }
 }
 
@@ -538,6 +584,8 @@ pub struct YTDugem {
     sheet_drag: f32,
     translating: bool,
     translation_request: u64,
+    settings_open: bool,
+    settings_section: SettingsSection,
     settings_query: String,
     /// `/` just focused the settings search; drop the `/` text that the same keystroke types.
     eat_slash: bool,
@@ -895,6 +943,8 @@ impl YTDugem {
             sheet_drag: 0.0,
             translating: false,
             translation_request: 0,
+            settings_open: false,
+            settings_section: SettingsSection::default(),
             settings_query: String::new(),
             eat_slash: false,
             playlist_files: Default::default(),
@@ -998,6 +1048,7 @@ impl YTDugem {
     /// Whether a dialog that handles its own Esc is showing. The shell then leaves Esc to it.
     fn dialog_open(&self) -> bool {
         self.palette_open
+            || self.settings_open
             || self.sign_in.open
             || self.switch_account
             || self.playlist_dialog.is_some()
@@ -3173,7 +3224,7 @@ impl YTDugem {
                             crate::tray::restore_window(hwnd);
                         }
                         self.expanded = false;
-                        self.navigate(Page::Settings);
+                        self.settings_open = true;
                     }
                     crate::tray::TrayAction::Quit => {
                         self.quitting = true;
@@ -3716,7 +3767,7 @@ impl YTDugem {
             egui::Popup::close_id(ui.ctx(), popup);
             match action {
                 AccountAction::SwitchDialog => self.switch_account = true,
-                AccountAction::Settings => self.navigate(Page::Settings),
+                AccountAction::Settings => self.settings_open = true,
                 AccountAction::SignOut => self.confirm_sign_out = true,
                 AccountAction::SignIn => self.open_sign_in(),
             }
@@ -4748,16 +4799,10 @@ impl YTDugem {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 self.account_button(ui);
-                if widgets::button(
-                    ui,
-                    Icon::Settings,
-                    30.0,
-                    self.page == Page::Settings,
-                    "Settings",
-                )
-                .clicked()
+                if widgets::button(ui, Icon::Settings, 30.0, self.settings_open, "Settings")
+                    .clicked()
                 {
-                    self.navigate(Page::Settings);
+                    self.settings_open = !self.settings_open;
                 }
                 self.output_button(ui);
                 ui.min_rect().left()
@@ -5650,7 +5695,6 @@ impl YTDugem {
                 ui.add_space(14.0);
                 self.filtered_track_list(ui, &p.tracks, &p.name, false, false);
             }
-            Page::Settings => self.settings_view(ui),
             Page::Stats => self.stats_view(ui),
         }
     }
@@ -6356,10 +6400,10 @@ impl YTDugem {
         }
         if settings {
             self.expanded = false;
-            self.navigate(Page::Settings);
+            self.settings_open = !self.settings_open;
         }
         // `/` jumps to the settings search, unless another field is being typed in.
-        if self.page == Page::Settings
+        if self.settings_open
             && !self.expanded
             && !typing
             && !self.palette_open
@@ -6492,6 +6536,7 @@ impl YTDugem {
             self.expanded_view(ctx, shown);
         }
         self.output_overlay(ctx);
+        self.settings_view(ctx);
         self.song_details_modal(ctx);
         self.palette(ctx);
         self.sign_in_dialog(ctx);
@@ -6574,6 +6619,20 @@ fn group_query(query: &str, group: &str, rows: &[&str]) -> Option<String> {
         Some(query.to_owned())
     } else {
         None
+    }
+}
+
+fn settings_group_query(
+    query: &str,
+    active: SettingsSection,
+    section: SettingsSection,
+    group: &str,
+    rows: &[&str],
+) -> Option<String> {
+    if query.is_empty() && active != section {
+        None
+    } else {
+        group_query(query, group, rows)
     }
 }
 
@@ -9025,7 +9084,7 @@ mod stream_settings_tests {
             Integrations::new(),
         );
         app.audio_devices_loaded = true;
-        app.navigate(Page::Settings);
+        app.settings_open = true;
         app.settings_query = "YouTube Premium audio".into();
 
         assert_eq!(
