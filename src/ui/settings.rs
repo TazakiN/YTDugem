@@ -7,32 +7,47 @@ impl YTDugem {
         if !self.settings_open {
             return;
         }
+        let frame = if self.library.theme == store::Theme::LiquidGlass {
+            egui::Frame::window(&ctx.global_style()).inner_margin(0.0)
+        } else {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(30, 32, 28))
+                .stroke(Stroke::new(1.0, Color32::from_gray(58)))
+                .corner_radius(14.0)
+                .inner_margin(0.0)
+        };
         let modal = egui::Modal::new(egui::Id::unique("settings-dialog"))
             .backdrop_color(Color32::from_black_alpha(160))
+            .frame(frame)
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(30, 32, 28))
-                    .stroke(Stroke::new(1.0, Color32::from_gray(58)))
-                    .corner_radius(14.0)
-                    .inner_margin(0.0)
-                    .show(ui, |ui| {
-                        ui.set_width(1000.0);
-                        ui.set_height(680.0);
-                        ui.horizontal_top(|ui| {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(236.0, 680.0),
-                                egui::Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.add_space(20.0);
-                                    ui.add_space(4.0);
+                let size = Vec2::new(1000.0, 680.0);
+                ui.set_min_size(size);
+                ui.set_max_size(size);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(236.0, 680.0),
+                        egui::Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_max_width(236.0);
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(14, 14))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
                                     egui::Frame::new()
-                                        .fill(Color32::from_rgb(40, 42, 38))
+                                        .fill(if self.library.theme == store::Theme::LiquidGlass {
+                                            widgets::white_alpha(12)
+                                        } else {
+                                            Color32::from_rgb(40, 42, 38)
+                                        })
                                         .corner_radius(8.0)
-                                        .inner_margin(egui::Margin::symmetric(10, 7))
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
                                         .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
                                             ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
                                                 let (r, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(16.0),
+                                                    Vec2::splat(15.0),
                                                     egui::Sense::hover(),
                                                 );
                                                 widgets::paint(
@@ -41,6 +56,8 @@ impl YTDugem {
                                                     r,
                                                     MUTED,
                                                 );
+                                                let input_w =
+                                                    (ui.available_width() - 18.0).max(60.0);
                                                 ui.add(
                                                     egui::TextEdit::singleline(
                                                         &mut self.settings_query,
@@ -51,15 +68,23 @@ impl YTDugem {
                                                             .color(MUTED),
                                                     )
                                                     .frame(bare_text_frame())
-                                                    .desired_width(150.0),
+                                                    .desired_width(input_w),
                                                 );
-                                                ui.label(
-                                                    RichText::new("/").size(11.0).color(MUTED),
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new("/")
+                                                                .size(11.0)
+                                                                .color(MUTED),
+                                                        );
+                                                    },
                                                 );
                                             });
                                         });
-                                    ui.add_space(18.0);
+                                    ui.add_space(16.0);
                                     let q = self.settings_query.trim().to_lowercase();
+                                    let mut first_group = true;
                                     for (group, entries) in SETTINGS_GROUPS {
                                         let matching: Vec<_> = entries
                                             .iter()
@@ -70,17 +95,24 @@ impl YTDugem {
                                         if matching.is_empty() {
                                             continue;
                                         }
-                                        ui.label(
-                                            RichText::new(group.to_uppercase())
-                                                .size(11.0)
-                                                .strong()
-                                                .color(MUTED),
-                                        );
-                                        ui.add_space(5.0);
+                                        if !first_group {
+                                            ui.add_space(14.0);
+                                        }
+                                        first_group = false;
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(10.0);
+                                            ui.label(
+                                                RichText::new(group.to_uppercase())
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(MUTED),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
                                         for (section, label, icon) in matching {
                                             let selected = self.settings_section == *section;
                                             let (rect, response) = ui.allocate_exact_size(
-                                                Vec2::new(ui.available_width(), 36.0),
+                                                Vec2::new(ui.available_width(), 34.0),
                                                 egui::Sense::click(),
                                             );
                                             if selected || response.hovered() {
@@ -98,7 +130,7 @@ impl YTDugem {
                                                 ui.painter(),
                                                 *icon,
                                                 Rect::from_min_size(
-                                                    rect.min + Vec2::new(10.0, 10.0),
+                                                    rect.min + Vec2::new(10.0, 9.0),
                                                     Vec2::splat(16.0),
                                                 ),
                                                 if selected { ACCENT } else { MUTED },
@@ -125,17 +157,23 @@ impl YTDugem {
                                                 self.settings_section = *section;
                                             }
                                         }
-                                        ui.add_space(14.0);
                                     }
-                                },
-                            );
-                            ui.separator();
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(763.0, 680.0),
-                                egui::Layout::top_down(Align::Min),
-                                |ui| {
+                                });
+                        },
+                    );
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(763.0, 680.0),
+                        egui::Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_max_width(763.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(24, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        ui.add_space(18.0);
+                                        ui.set_min_height(32.0);
                                         ui.label(
                                             RichText::new(format!(
                                                 "Settings / {}",
@@ -145,7 +183,7 @@ impl YTDugem {
                                                     "Search"
                                                 }
                                             ))
-                                            .size(17.0)
+                                            .size(16.0)
                                             .strong()
                                             .color(WHITE),
                                         );
@@ -165,20 +203,28 @@ impl YTDugem {
                                             },
                                         );
                                     });
-                                    ui.add_space(8.0);
-                                    ui.separator();
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("settings-content")
-                                        .max_height(620.0)
+                                });
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings-content")
+                                .auto_shrink([false, false])
+                                .max_height(ui.available_height())
+                                .show(ui, |ui| {
+                                    egui::Frame::NONE
+                                        .inner_margin(egui::Margin {
+                                            left: 24,
+                                            right: 24,
+                                            top: 18,
+                                            bottom: 24,
+                                        })
                                         .show(ui, |ui| {
-                                            ui.add_space(16.0);
+                                            ui.set_width(ui.available_width());
                                             self.settings_body(ui);
-                                            ui.add_space(20.0);
                                         });
-                                },
-                            );
-                        });
-                    });
+                                });
+                        },
+                    );
+                });
             });
         if modal.should_close() {
             self.settings_open = false;
