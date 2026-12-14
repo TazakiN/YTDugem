@@ -258,7 +258,6 @@ fn library_owns_its_sub_pages_and_other_pages_light_no_tab() {
     );
     for page in [
         Page::Search("x".into()),
-        Page::Settings,
         Page::Collection(album(1).0),
         Page::Artist("UC".into()),
     ] {
@@ -281,7 +280,8 @@ fn tabs_and_library_entries_navigate() {
     assert_eq!(h.state().page, Page::Library);
     h.get_by_label("Settings").click();
     h.run_steps(2);
-    assert_eq!(h.state().page, Page::Settings);
+    assert_eq!(h.state().page, Page::Library);
+    assert!(h.state().settings_open);
 }
 
 #[test]
@@ -411,7 +411,8 @@ fn ctrl_comma_opens_settings_and_slash_focuses_its_search() {
     let mut h = harness(app(), 1440.0, 900.0);
     h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Comma);
     h.run_steps(2);
-    assert_eq!(h.state().page, Page::Settings);
+    assert!(h.state().settings_open);
+    assert_eq!(h.state().page, Page::Home);
     h.key_press(egui::Key::Slash);
     h.event(egui::Event::Text("/".into()));
     h.run_steps(2);
@@ -813,7 +814,7 @@ fn settings_show_the_data_folder() {
     use egui_kittest::kittest::Queryable;
     let mut app = app();
     let folder = app.path.parent().unwrap().display().to_string();
-    app.page = Page::Settings;
+    app.settings_open = true;
     app.settings_query = "data folder".into();
     let h = harness(app, 1440.0, 900.0);
     h.get_by_label("Data folder");
@@ -1175,7 +1176,7 @@ fn queueing_from_a_song_menu_says_so() {
 fn accessible_settings_switch_toggles_by_its_name() {
     use egui_kittest::kittest::Queryable;
     let mut app = app();
-    app.navigate(Page::Settings);
+    app.settings_open = true;
     app.settings_query = "Record listening".into();
     let before = app.library.record_stats;
     let mut h = harness(app, 1440.0, 900.0);
@@ -1183,6 +1184,44 @@ fn accessible_settings_switch_toggles_by_its_name() {
         .click();
     h.run_steps(2);
     assert_eq!(h.state().library.record_stats, !before);
+}
+
+#[test]
+fn settings_dialog_switches_sections_and_escape_closes_it() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.settings_open = true;
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1440.0, 900.0))
+        .with_pixels_per_point(1.0)
+        .with_context_setup(|ctx| configure_style(ctx, store::Theme::Classic))
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, app: &mut YTDugem| {
+                let screen = ui.ctx().content_rect();
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+                ui.set_clip_rect(screen);
+                app.draw(&mut ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.get_by_label("Playback").click();
+    h.run_steps(2);
+    assert_eq!(h.state().settings_section, SettingsSection::Playback);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().settings_open);
+}
+
+#[test]
+fn settings_search_finds_settings_outside_the_selected_section() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    app.settings_open = true;
+    app.settings_query = "Record listening".into();
+    let h = harness(app, 1440.0, 900.0);
+    h.get_by_role_and_label(egui::Role::CheckBox, "Record listening stats");
 }
 
 #[test]
