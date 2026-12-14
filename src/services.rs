@@ -13,6 +13,7 @@ use std::{
 
 pub mod account;
 pub mod artist;
+pub mod best_part;
 pub mod history;
 pub mod lyrics;
 pub mod sponsorblock;
@@ -188,6 +189,9 @@ pub(crate) fn read_bounded(mut response: impl Read, max_bytes: usize) -> Result<
 
 /// The user agent for YouTube's media servers, as a desktop browser sends it.
 pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+/// Matches `auth::Session`'s `WEB_AGENT` so `googlevideo.com` sees the same client headers that
+/// minted a `WEB_REMIX` stream URL.
+pub const WEB_REMIX_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 const VISIONOS_VERSION: &str = "1.02";
 const VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
@@ -276,10 +280,66 @@ pub fn audio_stream(video_id: &str) -> Result<(String, f64)> {
     parse_audio_stream(&response)
 }
 
+/// Authenticated `WEB_REMIX` `player` fast path for YouTube Premium audio (~256 kbps Opus itag 774
+/// or AAC itag 141). Returns a direct stream only when the player yields an un-ciphered
+/// high-bitrate audio format; otherwise callers fall back to signed-in `yt-dlp`.
+pub fn audio_stream_premium(
+    video_id: &str,
+    session: &crate::auth::Session,
+) -> Result<(String, f64)> {
+    if !is_video_id(video_id) {
+        bail!("Not a YouTube video ID: {video_id}");
+    }
+    let body = json!({
+        "context": session.context(),
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    });
+    let response = session
+        .apply(
+            stream_client()?
+                .post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .json(&body),
+        )
+        .send()?;
+    let status = response.status();
+    let raw = read_bounded(response, YOUTUBE_JSON_LIMIT).unwrap_or_default();
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        SIGN_IN_REJECTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        bail!("YouTube Music player rejected sign-in ({status})");
+    }
+    if !status.is_success() || value.get("error").is_some() {
+        bail!("YouTube Music player request failed ({status})");
+    }
+    let format = parse_audio_format(&value)?;
+    if !is_premium_audio_format(&format) {
+        bail!("Authenticated player returned no direct high-bitrate stream");
+    }
+    Ok((format.url, format.duration_secs))
+}
+
+struct AudioFormat {
+    url: String,
+    duration_secs: f64,
+    bitrate: i64,
+    itag: Option<i64>,
+    opus: bool,
+}
+
+fn is_premium_audio_format(format: &AudioFormat) -> bool {
+    matches!(format.itag, Some(774 | 141)) || format.bitrate >= 200_000
+}
+
 /// The audio-only format of the highest bitrate that has a direct URL, as yt-dlp's `bestaudio`
 /// picks it: in the track's own language, and not the dynamic-range-compressed copy YouTube
 /// lists beside it (upstream Meiro `parseAudioStream`).
 fn parse_audio_stream(response: &Value) -> Result<(String, f64)> {
+    parse_audio_format(response).map(|f| (f.url, f.duration_secs))
+}
+
+fn parse_audio_format(response: &Value) -> Result<AudioFormat> {
     let status = response
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str);
@@ -293,36 +353,47 @@ fn parse_audio_stream(response: &Value) -> Result<(String, f64)> {
             status.unwrap_or("no status")
         );
     }
-    let mut best: Option<(&str, i64, f64)> = None;
+    let mut best: Option<AudioFormat> = None;
     for format in response
         .pointer("/streamingData/adaptiveFormats")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
-        let audio = format["mimeType"]
-            .as_str()
-            .is_some_and(|m| m.starts_with("audio/"));
+        let mime = format["mimeType"].as_str().unwrap_or("");
+        let audio = mime.starts_with("audio/");
         let url = format["url"].as_str().filter(|u| u.starts_with("https://"));
         let dub = format["audioTrack"].is_object()
             && !format["audioTrack"]["audioIsDefault"]
                 .as_bool()
                 .unwrap_or(false);
         let drc = format["isDrc"].as_bool().unwrap_or(false);
-        let bitrate = format["bitrate"].as_i64().unwrap_or(0);
+        let bitrate = format["bitrate"]
+            .as_i64()
+            .or_else(|| format["averageBitrate"].as_i64())
+            .unwrap_or(0);
         let (Some(url), true, false, false) = (url, audio, dub, drc) else {
             continue;
         };
-        if best.is_none_or(|(_, b, _)| bitrate > b) {
+        let opus = mime.to_ascii_lowercase().contains("opus");
+        if best
+            .as_ref()
+            .is_none_or(|b| bitrate > b.bitrate || (bitrate == b.bitrate && opus && !b.opus))
+        {
             let ms = format["approxDurationMs"]
                 .as_str()
                 .and_then(|s| s.parse::<f64>().ok())
                 .unwrap_or(0.0);
-            best = Some((url, bitrate, ms / 1000.0));
+            best = Some(AudioFormat {
+                url: url.to_owned(),
+                duration_secs: ms / 1000.0,
+                bitrate,
+                itag: format["itag"].as_i64(),
+                opus,
+            });
         }
     }
-    best.map(|(url, _, seconds)| (url.to_owned(), seconds))
-        .ok_or_else(|| anyhow!("The player lists no audio with a direct URL"))
+    best.ok_or_else(|| anyhow!("The player lists no audio with a direct URL"))
 }
 
 pub(crate) fn innertube_request(
@@ -1247,6 +1318,14 @@ pub struct SongInfo {
     pub like: Option<LikeStatus>,
     pub album_browse_id: Option<String>,
     pub artist_browse_id: Option<String>,
+    pub release_year: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SongDetails {
+    pub release_date: Option<String>,
+    pub view_count: Option<String>,
+    pub credits: Vec<(String, String)>,
 }
 
 /// The rating (when signed in) and the album and artist pages of a song.
@@ -1256,6 +1335,200 @@ pub fn song_info(video_id: &str) -> Result<SongInfo> {
     }
     let v = innertube_value("next", json!({"videoId": video_id, "isAudioOnly": true}))?;
     Ok(parse_song_info(&v, video_id))
+}
+
+const MUSIC_VIDEO_TYPE_ATV: &str = "MUSIC_VIDEO_TYPE_ATV";
+const MUSIC_ONLY_CACHE_LIMIT: usize = 128;
+
+static MUSIC_ONLY_CACHE: std::sync::Mutex<
+    std::collections::VecDeque<(String, u64, Option<String>)>,
+> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn music_video_type(renderer: &Value) -> Option<&str> {
+    renderer
+        .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn collect_panel_wrappers<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Object(map) => {
+            if let Some(wrapper) = map.get("playlistPanelVideoWrapperRenderer") {
+                out.push(wrapper);
+            }
+            for child in map.values() {
+                collect_panel_wrappers(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_panel_wrappers(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts the official audio-only (`MUSIC_VIDEO_TYPE_ATV`) counterpart video ID for `video_id`
+/// from an InnerTube `next` response's `playlistPanelVideoWrapperRenderer`.
+///
+/// Returns `None` when `video_id` is already `MUSIC_VIDEO_TYPE_ATV`, has no counterpart, or is not
+/// paired in any wrapper.
+pub fn parse_music_only_counterpart(next_response: &Value, video_id: &str) -> Option<String> {
+    if video_id.trim().is_empty() {
+        return None;
+    }
+    let mut wrappers = Vec::new();
+    collect_panel_wrappers(next_response, &mut wrappers);
+
+    for wrapper in &wrappers {
+        let Some(primary) = wrapper.pointer("/primaryRenderer/playlistPanelVideoRenderer") else {
+            continue;
+        };
+        if primary["videoId"].as_str() != Some(video_id) {
+            continue;
+        }
+        let primary_type = music_video_type(primary);
+        if primary_type == Some(MUSIC_VIDEO_TYPE_ATV) {
+            return None;
+        }
+        let Some(counterparts) = wrapper["counterpart"].as_array() else {
+            continue;
+        };
+        if let Some(found) = counterparts.iter().find_map(|entry| {
+            let cp = entry.pointer("/counterpartRenderer/playlistPanelVideoRenderer")?;
+            let cp_id = cp["videoId"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty() && *id != video_id)?;
+            let fits = match music_video_type(cp) {
+                Some(kind) => kind == MUSIC_VIDEO_TYPE_ATV,
+                // Accept an untyped counterpart only when primary explicitly declared a non-ATV type.
+                None => primary_type.is_some(),
+            };
+            fits.then(|| cp_id.to_owned())
+        }) {
+            return Some(found);
+        }
+    }
+
+    // Reversed pair fallback: YouTube occasionally places the ATV as primary and the video inside
+    // `counterpart`.
+    for wrapper in &wrappers {
+        let Some(primary) = wrapper.pointer("/primaryRenderer/playlistPanelVideoRenderer") else {
+            continue;
+        };
+        let Some(primary_id) = primary["videoId"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty() && *id != video_id)
+        else {
+            continue;
+        };
+        if music_video_type(primary) != Some(MUSIC_VIDEO_TYPE_ATV) {
+            continue;
+        }
+        let Some(counterparts) = wrapper["counterpart"].as_array() else {
+            continue;
+        };
+        let matches_video = counterparts.iter().any(|entry| {
+            entry
+                .pointer("/counterpartRenderer/playlistPanelVideoRenderer")
+                .is_some_and(|cp| {
+                    cp["videoId"].as_str() == Some(video_id)
+                        && music_video_type(cp) != Some(MUSIC_VIDEO_TYPE_ATV)
+                })
+        });
+        if matches_video {
+            return Some(primary_id.to_owned());
+        }
+    }
+
+    None
+}
+
+/// Resolves the official audio-only (`MUSIC_VIDEO_TYPE_ATV`) counterpart for a YouTube video ID
+/// via InnerTube `next`, returning `None` when the track is already audio-only or has no
+/// counterpart. Results are cached in memory per auth generation (bounded at 128 entries).
+pub fn resolve_music_only_id(video_id: &str) -> Result<Option<String>> {
+    if !is_video_id(video_id) {
+        bail!("Not a YouTube video ID: {video_id}");
+    }
+    let generation = crate::auth::generation();
+    if let Ok(mut cache) = MUSIC_ONLY_CACHE.lock() {
+        if let Some(pos) = cache
+            .iter()
+            .position(|(id, g, _)| id == video_id && *g == generation)
+        {
+            if let Some(entry) = cache.remove(pos) {
+                let result = entry.2.clone();
+                cache.push_back(entry);
+                return Ok(result);
+            }
+        }
+    }
+    let response = innertube_value(
+        "next",
+        json!({
+            "videoId": video_id,
+            "enablePersistentPlaylistPanel": true,
+            "isAudioOnly": true,
+        }),
+    )?;
+    let counterpart =
+        parse_music_only_counterpart(&response, video_id).filter(|id| is_video_id(id));
+    if let Ok(mut cache) = MUSIC_ONLY_CACHE.lock() {
+        cache.retain(|(id, g, _)| *g == generation && id != video_id);
+        while cache.len() >= MUSIC_ONLY_CACHE_LIMIT {
+            cache.pop_front();
+        }
+        cache.push_back((video_id.to_owned(), generation, counterpart.clone()));
+    }
+    Ok(counterpart)
+}
+
+/// Release date, view count, and track credits from YouTube Music `player` metadata.
+pub fn song_details(video_id: &str) -> Result<SongDetails> {
+    if !is_video_id(video_id) {
+        bail!("Not a YouTube video ID: {video_id}");
+    }
+    let v = innertube_value(
+        "player",
+        json!({"videoId": video_id, "contentCheckOk": true, "racyCheckOk": true}),
+    )?;
+    Ok(parse_song_details(&v, video_id))
+}
+
+/// Anonymous `WEB` InnerTube `next` request for YouTube's "Most replayed" heatmap curve.
+/// Never sends user session cookies so background lookups never touch watch history.
+pub fn fetch_heatmap(video_id: &str) -> Result<Option<best_part::Heatmap>> {
+    if !is_video_id(video_id) {
+        bail!("Not a YouTube video ID: {video_id}");
+    }
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20260708.00.00",
+                "hl": "en",
+                "gl": "US",
+            }
+        },
+        "videoId": video_id,
+    });
+    let response = client()?
+        .post("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/")
+        .header("X-YouTube-Client-Name", "1")
+        .header("X-YouTube-Client-Version", "2.20260708.00.00")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .json(&body)
+        .send()?
+        .error_for_status()?;
+    let raw = read_bounded(response, YOUTUBE_JSON_LIMIT)?;
+    let v: Value = serde_json::from_str(&raw)?;
+    Ok(best_part::parse_heatmap(&v))
 }
 
 fn find_panel_video<'a>(v: &'a Value, video_id: &str) -> Option<&'a Value> {
@@ -1269,6 +1542,18 @@ fn find_panel_video<'a>(v: &'a Value, video_id: &str) -> Option<&'a Value> {
     }
 }
 
+fn parse_byline_year(byline: &str) -> Option<String> {
+    // Skip the leading artist segment so an artist name like "1975" is never mistaken for a year.
+    let mut segments = byline.split('•').map(str::trim);
+    segments.next()?;
+    segments.find_map(|seg| {
+        (seg.len() == 4
+            && seg.bytes().all(|b| b.is_ascii_digit())
+            && matches!(seg.parse::<u16>(), Ok(1900..=2099)))
+        .then(|| seg.to_owned())
+    })
+}
+
 fn parse_song_info(v: &Value, video_id: &str) -> SongInfo {
     let like = find_renderer(v, "likeButtonRenderer")
         .and_then(|r| r["likeStatus"].as_str())
@@ -1279,6 +1564,7 @@ fn parse_song_info(v: &Value, video_id: &str) -> SongInfo {
             _ => None,
         });
     let mut endpoints: Vec<&Value> = vec![];
+    let mut release_year = None;
     if let Some(panel) = find_panel_video(v, video_id) {
         if let Some(items) = panel
             .pointer("/menu/menuRenderer/items")
@@ -1297,6 +1583,7 @@ fn parse_song_info(v: &Value, video_id: &str) -> SongInfo {
                     .filter_map(|r| r.pointer("/navigationEndpoint/browseEndpoint")),
             );
         }
+        release_year = parse_byline_year(&text(&panel["longBylineText"]));
     }
     let page_of = |kinds: &[&str]| {
         endpoints.iter().find_map(|e| {
@@ -1312,7 +1599,145 @@ fn parse_song_info(v: &Value, video_id: &str) -> SongInfo {
         album_browse_id: page_of(&["MUSIC_PAGE_TYPE_ALBUM"]),
         artist_browse_id: page_of(&["MUSIC_PAGE_TYPE_ARTIST"])
             .or_else(|| page_of(&["MUSIC_PAGE_TYPE_USER_CHANNEL"])),
+        release_year,
     }
+}
+
+pub(crate) fn parse_song_details(v: &Value, video_id: &str) -> SongDetails {
+    if v.pointer("/videoDetails/videoId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id != video_id)
+    {
+        return SongDetails::default();
+    }
+    let description = v
+        .pointer("/videoDetails/shortDescription")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            find_renderer(v, "musicDescriptionShelfRenderer")
+                .map(|shelf| text(&shelf["description"]))
+                .filter(|s| !s.trim().is_empty())
+        });
+    let (explicit_release, credits) = description
+        .as_deref()
+        .map(parse_description_metadata)
+        .unwrap_or_default();
+
+    let microformat = v.pointer("/microformat/playerMicroformatRenderer");
+    let release_date = explicit_release
+        .or_else(|| {
+            microformat
+                .and_then(|m| m["publishDate"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            microformat
+                .and_then(|m| m["uploadDate"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    let view_count = parse_count_value(v.pointer("/videoDetails/viewCount"))
+        .or_else(|| parse_count_value(microformat.map(|m| &m["viewCount"])));
+
+    SongDetails {
+        release_date,
+        view_count,
+        credits,
+    }
+}
+
+fn parse_count_value(value: Option<&Value>) -> Option<String> {
+    let val = value?;
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return s.parse::<u64>().ok().map(|n| n.to_string());
+    }
+    val.as_u64().map(|n| n.to_string())
+}
+
+pub(crate) fn format_count(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len() + trimmed.len() / 3);
+    for (i, ch) in trimmed.bytes().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(char::from(ch));
+    }
+    out.chars().rev().collect()
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+fn push_credit(credits: &mut Vec<(String, String)>, role: String, value: String) {
+    if !credits.iter().any(|(r, v)| r == &role && v == &value) {
+        credits.push((role, value));
+    }
+}
+
+fn parse_credit_line(raw_key: &str, raw_val: &str) -> Option<(String, String)> {
+    let val = raw_val.trim();
+    if val.is_empty() || val.starts_with("//") {
+        return None;
+    }
+    let role: String = raw_key.split_whitespace().collect::<Vec<_>>().join(" ");
+    if role.is_empty()
+        || role.len() > 48
+        || role.split_whitespace().count() > 6
+        || !role.chars().any(char::is_alphabetic)
+        || role.eq_ignore_ascii_case("http")
+        || role.eq_ignore_ascii_case("https")
+        || role.eq_ignore_ascii_case("mailto")
+    {
+        return None;
+    }
+    Some((role, val.to_owned()))
+}
+
+fn parse_description_metadata(desc: &str) -> (Option<String>, Vec<(String, String)>) {
+    let mut release_date = None;
+    let mut credits = Vec::new();
+    for raw_line in desc.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Provided to YouTube by ") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                push_credit(&mut credits, "Provided by".into(), val.to_owned());
+            }
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ignore_ascii_case(line, "Released on:") {
+            let val = rest.trim();
+            if !val.is_empty() && release_date.is_none() {
+                release_date = Some(val.to_owned());
+            }
+            continue;
+        }
+        if (line.starts_with('℗') || line.starts_with('©')) && line.chars().count() > 2 {
+            push_credit(&mut credits, "Copyright".into(), line.to_owned());
+            continue;
+        }
+        if let Some((raw_key, raw_val)) = line.split_once(':') {
+            if let Some((role, val)) = parse_credit_line(raw_key, raw_val) {
+                push_credit(&mut credits, role, val);
+            }
+        }
+    }
+    (release_date, credits)
 }
 
 pub fn radio(video_id: &str) -> Result<Vec<Track>> {
@@ -1986,7 +2411,10 @@ mod tests {
             {"playlistPanelVideoRenderer": {"videoId": "lYBUbBu4W08",
                 "longBylineText": {"runs": [
                     {"text": "Artist", "navigationEndpoint": {"browseEndpoint": ep("UCartist", "MUSIC_PAGE_TYPE_USER_CHANNEL")}},
-                    {"text": " - "}]},
+                    {"text": " • "},
+                    {"text": "Album", "navigationEndpoint": {"browseEndpoint": ep("MPREb_right", "MUSIC_PAGE_TYPE_ALBUM")}},
+                    {"text": " • "},
+                    {"text": "2021"}]},
                 "menu": {"menuRenderer": {"items": [
                     {"menuServiceItemRenderer": {}},
                     {"menuNavigationItemRenderer": {"navigationEndpoint": {"browseEndpoint": ep("MPREb_right", "MUSIC_PAGE_TYPE_ALBUM")}}},
@@ -1998,9 +2426,101 @@ mod tests {
                 like: Some(LikeStatus::Dislike),
                 album_browse_id: Some("MPREb_right".into()),
                 artist_browse_id: Some("UCreal".into()),
+                release_year: Some("2021".into()),
             }
         );
         assert_eq!(parse_song_info(&json!({}), "x"), SongInfo::default());
+    }
+
+    #[test]
+    fn parses_song_details_from_player_and_description() {
+        let player = json!({
+            "videoDetails": {
+                "videoId": "lYBUbBu4W08",
+                "viewCount": "12345678",
+                "shortDescription": "Provided to YouTube by Universal Music Group\n\nTrack Title · Artist\n\n℗ 1987 Record Label\n\nReleased on: 1987-07-27\n\nProducer: Jane Doe\nComposer: John Smith\nLyricist: John Smith\nStudio  Personnel, Mastering  Engineer: Alex Roe\nhttps://music.youtube.com/watch?v=lYBUbBu4W08\n0:45 Chorus\nAuto-generated by YouTube."
+            },
+            "microformat": {
+                "playerMicroformatRenderer": {
+                    "publishDate": "2018-01-01",
+                    "uploadDate": "2018-01-02",
+                    "viewCount": "999"
+                }
+            }
+        });
+        assert_eq!(
+            parse_song_details(&player, "lYBUbBu4W08"),
+            SongDetails {
+                release_date: Some("1987-07-27".into()),
+                view_count: Some("12345678".into()),
+                credits: vec![
+                    ("Provided by".into(), "Universal Music Group".into()),
+                    ("Copyright".into(), "℗ 1987 Record Label".into()),
+                    ("Producer".into(), "Jane Doe".into()),
+                    ("Composer".into(), "John Smith".into()),
+                    ("Lyricist".into(), "John Smith".into()),
+                    (
+                        "Studio Personnel, Mastering Engineer".into(),
+                        "Alex Roe".into()
+                    ),
+                ],
+            }
+        );
+
+        // Falls back to microformat publishDate when no explicit "Released on:" is present.
+        let upload_only = json!({
+            "videoDetails": {
+                "videoId": "lYBUbBu4W08",
+                "shortDescription": "Official video"
+            },
+            "microformat": {
+                "playerMicroformatRenderer": {
+                    "publishDate": "2024-02-03",
+                    "viewCount": "42000"
+                }
+            }
+        });
+        assert_eq!(
+            parse_song_details(&upload_only, "lYBUbBu4W08"),
+            SongDetails {
+                release_date: Some("2024-02-03".into()),
+                view_count: Some("42000".into()),
+                credits: vec![],
+            }
+        );
+
+        // Falls back to musicDescriptionShelfRenderer when shortDescription is absent.
+        let shelf = json!({
+            "musicDescriptionShelfRenderer": {
+                "description": {"runs": [{"text": "Producer: Shelf Producer\nReleased on: 2020-05-01"}]}
+            }
+        });
+        assert_eq!(
+            parse_song_details(&shelf, "lYBUbBu4W08"),
+            SongDetails {
+                release_date: Some("2020-05-01".into()),
+                view_count: None,
+                credits: vec![("Producer".into(), "Shelf Producer".into())],
+            }
+        );
+
+        // Mismatched videoId is ignored so another track's metadata is never shown.
+        assert_eq!(
+            parse_song_details(&player, "other_id_12"),
+            SongDetails::default()
+        );
+        assert_eq!(
+            parse_song_details(&json!({}), "lYBUbBu4W08"),
+            SongDetails::default()
+        );
+        assert_eq!(format_count("1234567"), "1,234,567");
+        assert_eq!(format_count("950"), "950");
+    }
+
+    #[test]
+    fn fetch_heatmap_rejects_invalid_video_id() {
+        assert!(fetch_heatmap("").is_err());
+        assert!(fetch_heatmap("not-a-valid-video-id").is_err());
     }
 
     #[test]
@@ -2008,6 +2528,16 @@ mod tests {
     fn live_song_info() {
         let info = song_info("lYBUbBu4W08").unwrap();
         println!("{info:?}");
+    }
+
+    #[test]
+    #[ignore = "requires internet access to YouTube; no account"]
+    fn live_fetch_heatmap() {
+        let heat = fetch_heatmap("dQw4w9WgXcQ")
+            .unwrap()
+            .expect("expected heatmap");
+        assert!(heat.segment_ms > 0);
+        assert!(!heat.intensity.is_empty());
     }
 
     #[test]
@@ -2276,6 +2806,151 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Sign in"));
+    }
+
+    #[test]
+    fn parse_audio_stream_prefers_premium_256_opus_over_160_and_skips_drc() {
+        let response = json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": [
+                {"itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "url": "https://v/251", "approxDurationMs": "200000"},
+                {"itag": 774, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 256000, "url": "https://v/774", "approxDurationMs": "200000"},
+                {"itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 280000, "url": "https://v/drc", "isDrc": true},
+                {"itag": 141, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 256000, "url": "https://v/141", "approxDurationMs": "200000"},
+                {"itag": 140, "mimeType": "audio/mp4", "bitrate": 320000, "url": "https://v/dub", "audioTrack": {"audioIsDefault": false}},
+                {"itag": 774, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 512000, "signatureCipher": "s=..."}
+            ]}
+        });
+        let format = parse_audio_format(&response).unwrap();
+        assert_eq!(format.url, "https://v/774");
+        assert_eq!(format.duration_secs, 200.0);
+        assert!(is_premium_audio_format(&format));
+        assert_eq!(
+            parse_audio_stream(&response).unwrap(),
+            ("https://v/774".to_owned(), 200.0)
+        );
+        let standard_only = json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": [
+                {"itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "url": "https://v/251", "approxDurationMs": "200000"}
+            ]}
+        });
+        assert!(!is_premium_audio_format(
+            &parse_audio_format(&standard_only).unwrap()
+        ));
+    }
+
+    #[test]
+    fn parse_music_only_counterpart_extracts_atv_and_skips_atv_or_unrelated() {
+        let panel = |id: &str, kind: Option<&str>| {
+            let mut watch = json!({"videoId": id});
+            if let Some(kind) = kind {
+                watch["watchEndpointMusicSupportedConfigs"] = json!({
+                    "watchEndpointMusicConfig": {"musicVideoType": kind}
+                });
+            }
+            json!({
+                "playlistPanelVideoRenderer": {
+                    "videoId": id,
+                    "navigationEndpoint": {"watchEndpoint": watch}
+                }
+            })
+        };
+        let wrapper = |primary: Value, counterparts: Vec<Value>| {
+            json!({
+                "playlistPanelVideoWrapperRenderer": {
+                    "primaryRenderer": primary,
+                    "counterpart": counterparts.into_iter().map(|c| json!({"counterpartRenderer": c})).collect::<Vec<_>>()
+                }
+            })
+        };
+
+        // Unrelated wrapper first, followed by music video -> official ATV counterpart.
+        let nested = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [
+                                                        wrapper(
+                                                            panel("otherVid001", Some("MUSIC_VIDEO_TYPE_OMV")),
+                                                            vec![panel("otherAtv001", Some("MUSIC_VIDEO_TYPE_ATV"))]
+                                                        ),
+                                                        wrapper(
+                                                            panel("omvVideo001", Some("MUSIC_VIDEO_TYPE_OMV")),
+                                                            vec![
+                                                                panel("ugcOther001", Some("MUSIC_VIDEO_TYPE_UGC")),
+                                                                panel("atvAudio001", Some("MUSIC_VIDEO_TYPE_ATV"))
+                                                            ]
+                                                        )
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_music_only_counterpart(&nested, "omvVideo001").as_deref(),
+            Some("atvAudio001")
+        );
+
+        // Already ATV -> None.
+        let already_atv = json!({
+            "contents": [wrapper(
+                panel("atvAudio001", Some("MUSIC_VIDEO_TYPE_ATV")),
+                vec![panel("omvVideo001", Some("MUSIC_VIDEO_TYPE_OMV"))]
+            )]
+        });
+        assert_eq!(
+            parse_music_only_counterpart(&already_atv, "atvAudio001"),
+            None
+        );
+
+        // Reversed wrapper (ATV primary, video in counterpart) resolves back to ATV when queried for the video.
+        assert_eq!(
+            parse_music_only_counterpart(&already_atv, "omvVideo001").as_deref(),
+            Some("atvAudio001")
+        );
+
+        // No counterpart / non-ATV counterpart / plain panel -> None (even when unrelated entries have pairs).
+        let no_counterpart = json!({
+            "contents": [
+                wrapper(
+                    panel("otherVid001", Some("MUSIC_VIDEO_TYPE_OMV")),
+                    vec![panel("otherAtv001", Some("MUSIC_VIDEO_TYPE_ATV"))]
+                ),
+                wrapper(
+                    panel("omvSolo0001", Some("MUSIC_VIDEO_TYPE_OMV")),
+                    vec![panel("omvAlt00001", Some("MUSIC_VIDEO_TYPE_OMV"))]
+                ),
+                panel("plainVid001", Some("MUSIC_VIDEO_TYPE_OMV"))
+            ]
+        });
+        assert_eq!(
+            parse_music_only_counterpart(&no_counterpart, "omvSolo0001"),
+            None
+        );
+        assert_eq!(
+            parse_music_only_counterpart(&no_counterpart, "plainVid001"),
+            None
+        );
+        assert_eq!(
+            parse_music_only_counterpart(&no_counterpart, "missing0001"),
+            None
+        );
+        assert!(resolve_music_only_id("bad").is_err());
     }
 
     #[test]

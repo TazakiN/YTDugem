@@ -355,6 +355,7 @@ fn show_event_name(library: &std::path::Path) -> Vec<u16> {
 /// Wait in the background for a second launch of the app with this library.
 pub fn listen_for_second_launch(library: &std::path::Path) {
     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    let _ = std::fs::remove_file(open_files_path(library));
     let name = show_event_name(library);
     // SAFETY: `name` is NUL-terminated; the auto-reset event lives as long as the app.
     let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
@@ -368,13 +369,73 @@ pub fn listen_for_second_launch(library: &std::path::Path) {
         if woke != windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
             return;
         }
-        SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
     });
+}
+
+fn open_files_path(library: &std::path::Path) -> std::path::PathBuf {
+    library.with_file_name("open-files.json")
+}
+
+fn open_files_lock_path(library: &std::path::Path) -> std::path::PathBuf {
+    library.with_file_name("open-files.lock")
+}
+
+/// Serialize handoff file read/modify/remove across concurrent Windows launches.
+fn with_open_files_lock<T>(library: &std::path::Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
+    let lock_path = open_files_lock_path(library);
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    lock_file.lock()?;
+    Ok(f())
+}
+
+fn append_open_files(
+    library: &std::path::Path,
+    open_files: &[std::path::PathBuf],
+) -> std::io::Result<()> {
+    let incoming: Vec<String> = open_files
+        .iter()
+        .filter_map(|p| p.to_str().map(str::to_owned))
+        .collect();
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    with_open_files_lock(library, || -> std::io::Result<()> {
+        let path = open_files_path(library);
+        let mut all: Vec<String> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        all.extend(incoming);
+        let tmp = library.with_file_name("open-files.json.tmp");
+        let bytes = serde_json::to_vec(&all).map_err(std::io::Error::other)?;
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })?
 }
 
 /// Ask the app already running with this library to show its window. False when no app of this
 /// version is listening, for example an older one.
+#[allow(dead_code)]
 pub fn show_running(library: &std::path::Path) -> bool {
+    show_running_with_files(library, &[])
+}
+
+/// Ask the running app to show its window and open `open_files`, writing any paths to the
+/// handoff file beside `library` before signaling the Win32 event.
+pub fn show_running_with_files(
+    library: &std::path::Path,
+    open_files: &[std::path::PathBuf],
+) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
     use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
@@ -384,6 +445,11 @@ pub fn show_running(library: &std::path::Path) -> bool {
         let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
         if event.is_null() {
             return false;
+        }
+        if !open_files.is_empty() {
+            if let Err(e) = append_open_files(library, open_files) {
+                eprintln!("YTDugem: could not forward open files: {e}");
+            }
         }
         // This launch came from the user, so it may hand the foreground to the running app.
         AllowSetForegroundWindow(ASFW_ANY);
@@ -395,15 +461,43 @@ pub fn show_running(library: &std::path::Path) -> bool {
 
 /// Whether a second launch asked for the window since the last call.
 pub fn take_show_request() -> bool {
-    SHOW_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+    SHOW_REQUESTED.swap(false, std::sync::atomic::Ordering::Acquire)
+}
+
+/// Read and remove any file paths forwarded by a second launch beside `library`.
+pub fn take_open_files(library: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let path = open_files_path(library);
+    if !path.exists() {
+        return Vec::new();
+    }
+    with_open_files_lock(library, || {
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(_) => return Vec::new(),
+        };
+        let _ = std::fs::remove_file(&path);
+        serde_json::from_slice::<Vec<String>>(&bytes)
+            .unwrap_or_default()
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn show_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn a_second_launch_reaches_the_app_with_the_same_library() {
+        let _guard = show_test_lock();
+        let _ = take_show_request();
         let library = std::env::temp_dir().join(format!(
             "ytdugem-show-test-{}\\library.json",
             std::process::id()
@@ -422,6 +516,58 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!take_show_request(), "one launch, one request");
+        if let Some(dir) = library.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn show_running_with_files_delivers_paths_and_removes_handoff_file() {
+        let _guard = show_test_lock();
+        let _ = take_show_request();
+        let dir =
+            std::env::temp_dir().join(format!("ytdugem-open-files-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let library = dir.join("library.json");
+        let handoff = open_files_path(&library);
+        let first = std::path::PathBuf::from(r"C:\Music\01 - Track One.mp3");
+        let second = std::path::PathBuf::from(r"C:\Music\日本語 & spaces\02.flac");
+
+        assert!(
+            !show_running_with_files(&library, std::slice::from_ref(&first)),
+            "no handoff file should be written when nothing listens"
+        );
+        assert!(!handoff.exists());
+
+        listen_for_second_launch(&library);
+        let wait_for_request = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !take_show_request() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "request never arrived"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        assert!(show_running_with_files(
+            &library,
+            std::slice::from_ref(&first)
+        ));
+        wait_for_request();
+        assert!(show_running_with_files(
+            &library,
+            std::slice::from_ref(&second)
+        ));
+        wait_for_request();
+        assert!(handoff.exists());
+
+        let delivered = take_open_files(&library);
+        assert_eq!(delivered, vec![first, second]);
+        assert!(!handoff.exists(), "handoff file should be removed");
+        assert!(take_open_files(&library).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

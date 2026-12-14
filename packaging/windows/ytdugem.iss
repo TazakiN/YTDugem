@@ -43,6 +43,7 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
+ChangesAssociations=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -56,6 +57,21 @@ Name: "{autodesktop}\YTDugem"; Filename: "{app}\YTDugem.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\YTDugem.exe"; Description: "{cm:LaunchProgram,YTDugem}"; Flags: nowait postinstall skipifsilent
+
+; Register in Windows Explorer's "Open with" menu without claiming default file associations.
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "YTDugem"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\YTDugem.exe"" ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe\SupportedTypes"; ValueType: string; ValueName: ".mp3"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe\SupportedTypes"; ValueType: string; ValueName: ".flac"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe\SupportedTypes"; ValueType: string; ValueName: ".m4a"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe\SupportedTypes"; ValueType: string; ValueName: ".aac"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe\SupportedTypes"; ValueType: string; ValueName: ".ogg"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe\SupportedTypes"; ValueType: string; ValueName: ".opus"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe\SupportedTypes"; ValueType: string; ValueName: ".wav"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe\SupportedTypes"; ValueType: string; ValueName: ".wma"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe\SupportedTypes"; ValueType: string; ValueName: ".alac"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\YTDugem.exe\SupportedTypes"; ValueType: string; ValueName: ".aiff"; ValueData: ""; Flags: uninsdeletekey
 
 ; An in-app update may add files the installer never recorded, and the app downloads its tools
 ; (src/tools.rs). The library and sign-in live in the user's application-data folder and are kept.

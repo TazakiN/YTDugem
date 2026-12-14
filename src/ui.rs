@@ -132,6 +132,60 @@ const RECENTS: usize = 12;
 
 /// Rapid changes (a slider drag, a track change's two saves) become one write.
 const LIBRARY_SAVE_AFTER: Duration = Duration::from_secs(1);
+
+const SLEEP_FADE_DURATION: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SleepTimer {
+    Off,
+    EndOfTrack,
+    Countdown {
+        deadline: Instant,
+        /// The user's volume before the 30-second fade-out began, restored once playback pauses.
+        fading_from: Option<f64>,
+    },
+}
+
+impl SleepTimer {
+    /// Advances fade state for an active, unpaused player and returns the target volume to apply.
+    fn step_fade(&mut self, now: Instant, user_volume: f64) -> Option<f64> {
+        let Self::Countdown {
+            deadline,
+            fading_from,
+        } = self
+        else {
+            return None;
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining >= SLEEP_FADE_DURATION {
+            return None;
+        }
+        let base = *fading_from.get_or_insert(user_volume);
+        Some(base * sleep_fade_gain(remaining))
+    }
+}
+
+/// Fade multiplier over the final 30 seconds of a sleep countdown (`1.0` until then, `0.0` at expiry).
+pub(crate) fn sleep_fade_gain(remaining: Duration) -> f64 {
+    if remaining >= SLEEP_FADE_DURATION {
+        1.0
+    } else {
+        (remaining.as_secs_f64() / SLEEP_FADE_DURATION.as_secs_f64()).clamp(0.0, 1.0)
+    }
+}
+
+/// Parses custom sleep timer minutes in `5..=720` (5 minutes to 12 hours).
+pub(crate) fn parse_custom_sleep_minutes(input: &str) -> Option<u64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .filter(|m| (5..=720).contains(m))
+}
+
 /// Shortest gap between two audio filter rebuilds while a slider moves.
 const AUDIO_FILTER_EVERY: Duration = Duration::from_millis(100);
 /// Shortest gap between two seeks sent while the seek bar is dragged.
@@ -169,7 +223,7 @@ enum LyricsMode {
 #[allow(clippy::large_enum_variant)]
 enum Event {
     Playing(u64, Track, Result<Player, String>),
-    Prepared(String, Option<Stream>),
+    Prepared(u64, String, Option<Stream>),
     AccountPlaylists(u64, Result<Vec<ShelfItem>, String>),
     Suggestions(u64, String, Result<Vec<String>, String>),
     /// Typeahead suggestions for the top bar search box: (request, query, suggestions).
@@ -183,6 +237,7 @@ enum Event {
     Translated(u64, Result<Translation, String>),
     Romanized(u64, String, Result<Romanization, String>),
     SongInfo(u64, String, Result<services::SongInfo, String>),
+    SongDetails(u64, String, Result<services::SongDetails, String>),
     /// A song menu's Open album lookup (request), for the song it was asked for.
     AlbumLookup(u64, Track, Result<services::SongInfo, String>),
     /// A rating sent for a track under (account epoch); carries the rating it replaced, to
@@ -207,6 +262,7 @@ enum Event {
     Recents(u64, Result<Vec<Track>, String>),
     Collection(u64, Result<Collection, String>),
     Imported(Result<Vec<Track>, String>),
+    OpenedFiles(u64, Result<Vec<Track>, String>),
     Lyrics(u64, String, Result<services::lyrics::Lyrics, String>),
     /// One provider's answer for the provider drawer: (probe generation, provider id, result).
     LyricsProbe(u64, &'static str, Result<services::lyrics::Lyrics, String>),
@@ -251,6 +307,12 @@ enum Event {
     Tools(tool_setup::ToolEvent),
     /// SponsorBlock non-music segments of (track key); an error means none are skipped.
     Segments(String, Result<Vec<services::sponsorblock::Segment>, String>),
+    /// YouTube "Most replayed" heatmap for (request, track key).
+    Heatmap(
+        u64,
+        String,
+        Result<Option<services::best_part::Heatmap>, String>,
+    ),
 }
 
 pub struct YTDugem {
@@ -352,8 +414,7 @@ pub struct YTDugem {
     glass: Option<live_glass::GlassGpu>,
     import_path: String,
     download_path: String,
-    sleep_until: Option<Instant>,
-    stop_after_track: bool,
+    sleep_timer: SleepTimer,
     account: Option<Account>,
     /// The sign-in dialog while it is open.
     sign_in: SignIn,
@@ -420,6 +481,8 @@ pub struct YTDugem {
     reopened: Option<(String, Instant)>,
     /// Key of the track being prepared now, so one resolution runs at a time.
     preparing: Option<String>,
+    /// Bumped whenever cached streams are invalidated so stale `Prepared` events are ignored.
+    prepare_generation: u64,
     /// The queue's keys before Shuffle reordered it, for turning Shuffle off.
     pre_shuffle: Vec<String>,
     /// The outgoing track during a crossfade.
@@ -458,6 +521,10 @@ pub struct YTDugem {
     /// Rating and album/artist pages of (track key), for the sheet's like button and menu.
     song_info: Option<(String, services::SongInfo)>,
     song_info_request: u64,
+    /// YouTube "Most replayed" heatmap of (track key); `None` until fetched.
+    heatmap: Option<(String, Option<services::best_part::Heatmap>)>,
+    heatmap_request: u64,
+    song_details: SongDetailsDialog,
     album_lookup_request: u64,
     /// Bumped whenever the account changes, so ratings and liked songs of another account are
     /// dropped when they arrive.
@@ -477,6 +544,8 @@ pub struct YTDugem {
     playlist_files: playlist_files::PlaylistFiles,
     updates: updater::Updates,
     tool_setup: tool_setup::ToolSetup,
+    pending_open_files: Vec<PathBuf>,
+    open_files_request: u64,
     stats: stats_page::Stats,
     /// Registers plays in the signed-in account's YouTube Music history.
     history: services::history::Reporter,
@@ -484,6 +553,25 @@ pub struct YTDugem {
 }
 
 const SCREENSHOT_FRAMES: u32 = 120;
+
+/// Song Info & Stats for Nerds modal state (loaded lazily on demand).
+#[derive(Default)]
+struct SongDetailsDialog {
+    open: bool,
+    track_key: Option<String>,
+    loading: bool,
+    request: u64,
+    details: Option<Result<services::SongDetails, String>>,
+}
+
+impl SongDetailsDialog {
+    fn clear_cached(&mut self) {
+        self.request += 1;
+        self.track_key = None;
+        self.loading = false;
+        self.details = None;
+    }
+}
 
 /// A toast waiting for `show_toasts`.
 struct QueuedToast {
@@ -531,6 +619,11 @@ impl YTDugem {
             self.expanded = open;
             self.play(t);
         }
+        self
+    }
+    /// Audio files passed on the command line; waits for first-start tool downloads if needed.
+    pub fn with_open_files(mut self, files: Vec<PathBuf>) -> Self {
+        self.open_files(files);
         self
     }
     fn screenshot_step(&mut self, ctx: &egui::Context) {
@@ -723,8 +816,7 @@ impl YTDugem {
             glass: None,
             import_path: String::new(),
             download_path,
-            sleep_until: None,
-            stop_after_track: false,
+            sleep_timer: SleepTimer::Off,
             account,
             sign_in: SignIn::default(),
             switch_account: false,
@@ -769,6 +861,7 @@ impl YTDugem {
             prepared: None,
             reopened: None,
             preparing: None,
+            prepare_generation: 0,
             pre_shuffle: vec![],
             fade: None,
             crossfading: false,
@@ -791,6 +884,9 @@ impl YTDugem {
             output_open: false,
             song_info: None,
             song_info_request: 0,
+            heatmap: None,
+            heatmap_request: 0,
+            song_details: SongDetailsDialog::default(),
             album_lookup_request: 0,
             account_epoch: 0,
             liked_songs: None,
@@ -804,6 +900,8 @@ impl YTDugem {
             playlist_files: Default::default(),
             updates: Default::default(),
             tool_setup: Default::default(),
+            pending_open_files: vec![],
+            open_files_request: 0,
             stats,
             history: Default::default(),
             search_box: Default::default(),
@@ -906,6 +1004,7 @@ impl YTDugem {
             || self.delete_download.is_some()
             || self.stats.confirm_clear
             || self.confirm_sign_out
+            || self.song_details.open
             || self.playlist_files.export.is_some()
             || (self.updates.available.is_some() && self.updates.prompt)
             || !self.tool_setup.missing.is_empty()
@@ -1169,6 +1268,21 @@ impl YTDugem {
             let _ = tx.send(Event::Imported(services::import_local(&p).map_err(err)));
         });
     }
+    fn open_files(&mut self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        if !self.tool_setup.missing.is_empty() {
+            self.pending_open_files.extend(files);
+            return;
+        }
+        self.open_files_request += 1;
+        let id = self.open_files_request;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::OpenedFiles(id, load_open_files(&files).map_err(err)));
+        });
+    }
     fn start_tracks(&mut self, tracks: Vec<Track>, index: usize, origin: &str) {
         if let Some(track) = tracks.get(index).cloned() {
             self.library.queue = tracks.into_iter().skip(index + 1).collect();
@@ -1199,14 +1313,15 @@ impl YTDugem {
             paused: true,
             ..Default::default()
         };
-        let (volume, speed, audio) = (
+        let (volume, speed, audio, stream_options) = (
             if self.crossfading {
                 0.0
             } else {
-                self.library.volume
+                self.effective_player_volume(Instant::now())
             },
             self.library.speed,
             self.library.audio.clone(),
+            self.stream_options(),
         );
         // Optimistic: the chosen track becomes the current one now, while the stream resolves,
         // so the player, rows and artwork react to the click instead of to mpv seconds later.
@@ -1235,6 +1350,11 @@ impl YTDugem {
             }
             self.current = Some(t.clone());
             self.request_song_info();
+            self.request_heatmap();
+            self.song_details.clear_cached();
+            if self.song_details.open {
+                self.open_song_details();
+            }
             if self.library.lyrics_enabled {
                 self.request_lyrics(None);
             } else {
@@ -1247,7 +1367,7 @@ impl YTDugem {
         std::thread::spawn(move || {
             let mut p = Player::new();
             let r = p
-                .load_prepared(&t.source, prepared, volume, speed, &audio)
+                .load_prepared(&t.source, prepared, volume, speed, &audio, stream_options)
                 .map(|_| p)
                 .map_err(err);
             let _ = tx.send(Event::Playing(id, t, r));
@@ -1274,7 +1394,7 @@ impl YTDugem {
     /// Seek past a non-music segment that playback just entered, or end the track when the
     /// segment runs to its end.
     fn skip_non_music(&mut self) {
-        let s = self.status;
+        let s = &self.status;
         if !self.library.skip_non_music || self.loading || s.paused || s.ended {
             return;
         }
@@ -1338,6 +1458,60 @@ impl YTDugem {
                 id,
                 t.key().to_owned(),
                 services::song_info(&t.id).map_err(err),
+            ));
+        });
+    }
+    /// YouTube "Most replayed" heatmap for the current track, fetched anonymously in the background.
+    fn request_heatmap(&mut self) {
+        self.heatmap_request += 1;
+        self.heatmap = None;
+        let Some(t) = self.current.clone().filter(is_youtube_track) else {
+            return;
+        };
+        let (id, tx) = (self.heatmap_request, self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::Heatmap(
+                id,
+                t.key().to_owned(),
+                services::fetch_heatmap(&t.id).map_err(err),
+            ));
+        });
+    }
+    /// Opens the Song Info & Stats for Nerds modal and lazily loads track credits on demand.
+    pub(super) fn open_song_details(&mut self) {
+        let Some(track) = self.current.clone() else {
+            self.song_details.open = false;
+            return;
+        };
+        self.song_details.open = true;
+        let same_track = self.song_details.track_key.as_deref() == Some(track.key());
+        if same_track
+            && (self.song_details.loading || matches!(self.song_details.details, Some(Ok(_))))
+        {
+            return;
+        }
+        self.fetch_song_details(&track);
+    }
+    pub(super) fn fetch_song_details(&mut self, track: &Track) {
+        self.song_details.request += 1;
+        self.song_details.track_key = Some(track.key().to_owned());
+        self.song_details.details = None;
+        if !is_youtube_track(track) {
+            self.song_details.loading = false;
+            return;
+        }
+        self.song_details.loading = true;
+        let (id, key, video_id, tx) = (
+            self.song_details.request,
+            track.key().to_owned(),
+            track.id.clone(),
+            self.tx.clone(),
+        );
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::SongDetails(
+                id,
+                key,
+                services::song_details(&video_id).map_err(err),
             ));
         });
     }
@@ -1456,7 +1630,11 @@ impl YTDugem {
                 }
                 if let Some(fade) = &mut self.fade {
                     fade.started = Some(Instant::now());
-                } else if self.player.volume(self.library.volume).is_err() {
+                } else if self
+                    .player
+                    .volume(self.effective_player_volume(Instant::now()))
+                    .is_err()
+                {
                     // Started silent for a blend that has already ended; restore it.
                     self.toast_error("Could not restore the volume after a crossfade");
                 }
@@ -1493,8 +1671,8 @@ impl YTDugem {
     fn next(&mut self, automatic: bool) {
         self.play_request += 1;
         self.loading = false;
-        if automatic && self.stop_after_track {
-            self.stop_after_track = false;
+        if automatic && matches!(self.sleep_timer, SleepTimer::EndOfTrack) {
+            self.sleep_timer = SleepTimer::Off;
             self.stop();
             return;
         }
@@ -1637,6 +1815,10 @@ impl YTDugem {
         } else {
             self.song_info_request += 1;
         }
+        self.song_details.clear_cached();
+        if self.song_details.open {
+            self.open_song_details();
+        }
     }
     /// A translation still running is for the previous language: drop it, then ask again.
     fn set_translation_language(&mut self, language: String) {
@@ -1648,8 +1830,21 @@ impl YTDugem {
             self.request_translation();
         }
     }
+    pub(super) fn stream_options(&self) -> crate::player::StreamOptions {
+        crate::player::StreamOptions {
+            premium_audio: self.library.youtube_premium_audio,
+            prefer_music_only: self.library.prefer_music_only,
+        }
+    }
+    pub(super) fn invalidate_streams(&mut self) {
+        crate::player::clear_streams();
+        self.prepared = None;
+        self.preparing = None;
+        self.prepare_generation = self.prepare_generation.wrapping_add(1);
+    }
     fn sync_account(&mut self) {
         self.invalidate_account_results();
+        self.invalidate_streams();
         self.account = auth::current_account();
         (self.channels, self.source) = auth::current_channels();
         self.load_home();
@@ -1735,18 +1930,21 @@ impl YTDugem {
         }
         let key = next.key().to_owned();
         self.preparing = Some(key.clone());
+        let stream_options = self.stream_options();
+        let generation = self.prepare_generation;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Event::Prepared(
+                generation,
                 key,
-                crate::player::resolve_stream(&next.source),
+                crate::player::resolve_stream(&next.source, stream_options),
             ));
         });
     }
     /// Near the end of a track, hand it to a fading player and start the next one silently.
     fn maybe_crossfade(&mut self) {
         let seconds = f64::from(self.library.crossfade_seconds.min(12));
-        let s = self.status;
+        let s = &self.status;
         let remaining = s.duration - s.position;
         // Half a second of lead covers mpv opening an already-prepared stream.
         if seconds <= 0.0
@@ -1757,7 +1955,7 @@ impl YTDugem {
             || s.ended
             || s.duration < seconds * 3.0
             || remaining > seconds + 0.5
-            || self.stop_after_track
+            || matches!(self.sleep_timer, SleepTimer::EndOfTrack)
         {
             return;
         }
@@ -1782,6 +1980,7 @@ impl YTDugem {
     }
     /// Equal-power blend: the outgoing track follows cos, the incoming one sin.
     fn step_fade(&mut self) {
+        let volume = self.effective_player_volume(Instant::now());
         let Some(fade) = &mut self.fade else { return };
         let old_alive = fade.old.poll().is_some_and(|s| !s.ended && !s.errored);
         let t = fade.started.map_or(0.0, |at| {
@@ -1789,7 +1988,6 @@ impl YTDugem {
         });
         if fade.started.is_some() && old_alive && t < 1.0 {
             let (old, new) = fade_gains(t);
-            let volume = self.library.volume;
             let _ = fade.old.volume(volume * old);
             let _ = self.player.volume(volume * new);
         } else if fade.started.is_some() || !old_alive {
@@ -1798,7 +1996,9 @@ impl YTDugem {
     }
     fn finish_fade(&mut self) {
         if self.fade.take().is_some() && self.player.is_active() {
-            let r = self.player.volume(self.library.volume);
+            let r = self
+                .player
+                .volume(self.effective_player_volume(Instant::now()));
             self.report(r);
         }
     }
@@ -2945,6 +3145,8 @@ impl YTDugem {
                 if let Some(hwnd) = self.hwnd {
                     crate::tray::restore_window(hwnd);
                 }
+                let files = crate::tray::take_open_files(&self.path);
+                self.open_files(files);
             }
             let Some(tray) = self.tray.as_mut() else {
                 return;
@@ -3942,6 +4144,18 @@ impl YTDugem {
                 Event::SongInfo(id, key, Ok(info)) if id == self.song_info_request => {
                     self.song_info = Some((key, info));
                 }
+                Event::Heatmap(id, key, Ok(heatmap))
+                    if id == self.heatmap_request
+                        && self.current.as_ref().is_some_and(|t| t.key() == key) =>
+                {
+                    self.heatmap = Some((key, heatmap));
+                }
+                Event::SongDetails(id, key, result) if id == self.song_details.request => {
+                    self.song_details.loading = false;
+                    if self.current.as_ref().map(Track::key) == Some(key.as_str()) {
+                        self.song_details.details = Some(result);
+                    }
+                }
                 Event::LikedSongs(epoch, r) if epoch == self.account_epoch => {
                     match r {
                         Ok(ids) => {
@@ -3968,7 +4182,9 @@ impl YTDugem {
                         }
                     }
                 }
-                Event::Prepared(key, stream) => {
+                Event::Prepared(generation, key, stream)
+                    if generation == self.prepare_generation =>
+                {
                     if self.preparing.as_deref() == Some(key.as_str()) {
                         self.preparing = None;
                     }
@@ -4089,6 +4305,13 @@ impl YTDugem {
                         Err(e) => self.toast_error(e),
                     }
                 }
+                Event::OpenedFiles(id, r) if id == self.open_files_request => match r {
+                    Ok(tracks) if !tracks.is_empty() => {
+                        self.start_tracks(tracks, 0, "Local files");
+                    }
+                    Ok(_) => self.toast_error("Could not open any audio files"),
+                    Err(e) => self.toast_error(e),
+                },
                 Event::DownloadProgress(key, f) => {
                     if let Some(d) = self.downloads.iter_mut().find(|d| d.track.key() == key) {
                         if matches!(d.state, DownloadState::Running(_)) {
@@ -4229,38 +4452,46 @@ impl YTDugem {
                     }
                 }
                 Event::Update(e) => self.update_event(ctx, e),
-                Event::Tools(e) => self.tool_event(e),
+                Event::Tools(e) => {
+                    self.tool_event(e);
+                    if self.tool_setup.missing.is_empty() && !self.pending_open_files.is_empty() {
+                        let pending = std::mem::take(&mut self.pending_open_files);
+                        self.open_files(pending);
+                    }
+                }
                 // A failed lookup just means nothing is skipped.
                 Event::Segments(key, Ok(segments)) => self.skipper.set(&key, segments),
                 _ => {}
             }
         }
-        if self.last_poll.elapsed() > Duration::from_millis(100) {
+        let polled = self.last_poll.elapsed() > Duration::from_millis(100);
+        if polled {
             self.last_poll = Instant::now();
             if let Some(s) = self.player.poll() {
+                let (errored, ended, position) = (s.errored, s.ended, s.position);
                 self.status = s;
                 // Before a finished track moves on, so its last moments count.
                 self.track_listen();
                 // A failed open also rejects mpv's later commands; its own toast says enough.
                 let error = self.player.take_error();
-                if let Some(error) = error.filter(|_| !s.errored) {
+                if let Some(error) = error.filter(|_| !errored) {
                     self.toast_error(error);
                 }
-                if !s.errored && s.position > 1.0 {
+                if !errored && position > 1.0 {
                     self.failed_in_a_row = 0;
                 }
-                if s.errored {
+                if errored {
                     // A cached stream URL that failed must not be reused on the next try.
                     if let Some(t) = &self.current {
                         crate::player::forget_stream(&t.source);
                     }
-                    if let Some(t) = self.reopen_target(s.position) {
+                    if let Some(t) = self.reopen_target(position) {
                         self.reopened = Some((t.key().to_owned(), Instant::now()));
                         self.play(t);
                     } else {
                         self.playback_failed("could not be opened");
                     }
-                } else if s.ended {
+                } else if ended {
                     self.next(true);
                 } else {
                     self.skip_non_music();
@@ -4272,11 +4503,7 @@ impl YTDugem {
             self.maybe_crossfade();
             self.prepare_next();
         }
-        if self.sleep_until.is_some_and(|t| Instant::now() >= t) {
-            self.sleep_until = None;
-            self.stop();
-            self.toast_info("Sleep timer finished");
-        }
+        self.step_sleep_timer(Instant::now(), polled);
         if self.library.discord_enabled {
             if let Some(track) = self
                 .current
@@ -4316,14 +4543,15 @@ impl YTDugem {
                     self.report(r);
                 }
                 MediaEvent::Volume(v) if v.is_finite() => {
-                    self.library.volume = (v * 100.0).clamp(0.0, 100.0);
-                    let r = self.player.volume(self.library.volume);
-                    self.report(r);
-                    self.save();
+                    self.set_volume(v * 100.0);
                 }
                 MediaEvent::Stop => {
                     self.stop();
                     self.current = None;
+                    self.heatmap = None;
+                    self.heatmap_request += 1;
+                    self.song_details.open = false;
+                    self.song_details.clear_cached();
                 }
                 _ => {}
             }
@@ -4652,12 +4880,108 @@ impl YTDugem {
             .duration
             .max(self.current.as_ref().map_or(0.0, |t| t.duration))
     }
+    pub(super) fn best_part_start(&self) -> Option<services::best_part::BestPartStart> {
+        let track = self.current.as_ref()?;
+        let heatmap = self
+            .heatmap
+            .as_ref()
+            .filter(|(k, _)| k == track.key())
+            .and_then(|(_, h)| h.as_ref());
+        let lyric_lines: Vec<(f64, &str)> = self
+            .lyrics
+            .iter()
+            .map(|l| (l.time, l.text.as_str()))
+            .collect();
+        services::best_part::find_best_part(heatmap, &lyric_lines, self.duration())
+    }
+    fn effective_player_volume(&self, now: Instant) -> f64 {
+        match self.sleep_timer {
+            SleepTimer::Countdown {
+                deadline,
+                fading_from: Some(base),
+            } => base * sleep_fade_gain(deadline.saturating_duration_since(now)),
+            SleepTimer::Countdown { deadline, .. }
+                if self.loading || (!self.status.paused && !self.status.ended) =>
+            {
+                self.library.volume * sleep_fade_gain(deadline.saturating_duration_since(now))
+            }
+            _ => self.library.volume,
+        }
+    }
+    /// Replaces the active sleep timer, restoring the player's volume when leaving a fade-out.
+    fn set_sleep_timer(&mut self, next: SleepTimer) {
+        let prev = std::mem::replace(&mut self.sleep_timer, next);
+        if let SleepTimer::Countdown {
+            fading_from: Some(saved),
+            ..
+        } = prev
+        {
+            if !matches!(
+                self.sleep_timer,
+                SleepTimer::Countdown {
+                    fading_from: Some(_),
+                    ..
+                }
+            ) && self.player.is_active()
+                && self.fade.is_none()
+            {
+                let r = self.player.volume(saved);
+                self.report(r);
+            }
+        }
+    }
+    /// Keeps any active sleep fade anchored to the user's new volume and pushes it to the player.
+    fn apply_manual_volume(&mut self) {
+        if let SleepTimer::Countdown {
+            fading_from: slot @ Some(_),
+            ..
+        } = &mut self.sleep_timer
+        {
+            *slot = Some(self.library.volume);
+        }
+        if self.player.is_active() && self.fade.is_none() {
+            let volume = self.effective_player_volume(Instant::now());
+            let result = self.player.volume(volume);
+            self.report(result);
+        }
+    }
+    fn step_sleep_timer(&mut self, now: Instant, apply_fade: bool) {
+        if let SleepTimer::Countdown {
+            deadline,
+            fading_from,
+        } = self.sleep_timer
+        {
+            if now >= deadline {
+                let saved_volume = fading_from.unwrap_or(self.library.volume);
+                self.sleep_timer = SleepTimer::Off;
+                self.fade = None;
+                if self.loading {
+                    self.pause_when_ready = true;
+                } else if self.player.is_active() && !self.status.paused && !self.status.ended {
+                    let r = self.player.toggle();
+                    self.report(r);
+                }
+                if self.player.is_active() {
+                    let r = self.player.volume(saved_volume);
+                    self.report(r);
+                }
+                self.toast_info("Sleep timer paused playback");
+                return;
+            }
+        }
+        if self.player.is_active() && !self.status.paused && !self.status.ended {
+            if let Some(target) = self.sleep_timer.step_fade(now, self.library.volume) {
+                if apply_fade && self.fade.is_none() {
+                    let _ = self.player.volume(target);
+                }
+            }
+        }
+    }
     fn volume_slider(&mut self, ui: &mut egui::Ui, width: f32, id: &str) {
         let old = self.library.volume;
         let r = widgets::slider(ui, id, &mut self.library.volume, 100.0, width, "Volume");
-        if (old - self.library.volume).abs() > 0.01 && self.player.is_active() {
-            let result = self.player.volume(self.library.volume);
-            self.report(result);
+        if (old - self.library.volume).abs() > 0.01 {
+            self.apply_manual_volume();
         }
         if r.drag_stopped() || r.clicked() {
             self.save();
@@ -4670,10 +4994,7 @@ impl YTDugem {
             return;
         }
         self.library.volume = volume;
-        if self.player.is_active() {
-            let result = self.player.volume(volume);
-            self.report(result);
-        }
+        self.apply_manual_volume();
         self.save();
     }
     /// Mute, or go back to the volume from before Mute (half volume if there is none).
@@ -4834,7 +5155,7 @@ impl YTDugem {
         if !ui.is_rect_visible(rect) {
             return response.clicked();
         }
-        warm_on_hover(ui, &response, track);
+        warm_on_hover(ui, &response, track, self.stream_options());
         let active = self
             .current
             .as_ref()
@@ -5376,6 +5697,26 @@ fn open_library(path: &Path) -> (Library, String, bool) {
             true,
         ),
     }
+}
+
+/// Probe opened local files via `services::import_local`, skipping unreadable entries unless
+/// none could be opened.
+fn load_open_files(files: &[PathBuf]) -> anyhow::Result<Vec<Track>> {
+    let mut tracks = Vec::new();
+    let mut first_error = None;
+    for path in files {
+        match services::import_local(path) {
+            Ok(mut imported) => tracks.append(&mut imported),
+            Err(e) if first_error.is_none() => first_error = Some(e),
+            Err(_) => {}
+        }
+    }
+    if tracks.is_empty() {
+        return Err(
+            first_error.unwrap_or_else(|| anyhow::anyhow!("Could not open any audio files"))
+        );
+    }
+    Ok(tracks)
 }
 
 /// Add imported `tracks` to `local`. A file already there (matched by path, ignoring the Windows
@@ -6151,6 +6492,7 @@ impl YTDugem {
             self.expanded_view(ctx, shown);
         }
         self.output_overlay(ctx);
+        self.song_details_modal(ctx);
         self.palette(ctx);
         self.sign_in_dialog(ctx);
         self.switch_account_dialog(ctx);
@@ -7234,13 +7576,18 @@ const WARM_DWELL: f32 = 0.15;
 
 /// Resolve a song row's stream while the pointer rests on it or presses it, so the click that
 /// follows plays from the cache instead of waiting on YouTube.
-fn warm_on_hover(ui: &egui::Ui, response: &egui::Response, track: &Track) {
+fn warm_on_hover(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    track: &Track,
+    options: crate::player::StreamOptions,
+) {
     if !response.hovered() || !track.source.starts_with("https://") {
         return;
     }
     let still = ui.input(|i| i.pointer.time_since_last_movement());
     if still >= WARM_DWELL || response.is_pointer_button_down_on() {
-        crate::player::warm_stream(&track.source);
+        crate::player::warm_stream(&track.source, options);
     } else {
         ui.ctx()
             .request_repaint_after(Duration::from_secs_f32(WARM_DWELL - still));
@@ -8198,14 +8545,26 @@ mod stale_result_tests {
         let mut app = app();
         let old_epoch = app.account_epoch;
         let old_song_info = app.song_info_request;
+        let old_song_details = app.song_details.request;
         app.invalidate_account_results();
         assert!(app.song_info_request > old_song_info);
+        assert!(app.song_details.request > old_song_details);
 
         deliver(
             &mut app,
             Event::SongInfo(old_song_info, "k".into(), Ok(services::SongInfo::default())),
         );
         assert!(app.song_info.is_none());
+
+        deliver(
+            &mut app,
+            Event::SongDetails(
+                old_song_details,
+                "k".into(),
+                Ok(services::SongDetails::default()),
+            ),
+        );
+        assert!(app.song_details.details.is_none());
 
         app.page = Page::Library;
         deliver(
@@ -8261,6 +8620,54 @@ mod stale_result_tests {
         assert!(!app.artists.pages.contains_key("UC0"));
         assert!(app.artists.pages.contains_key("UC79"));
     }
+
+    #[test]
+    fn stale_heatmap_events_are_ignored_and_current_track_resolves_best_part() {
+        let mut app = app();
+        app.current = Some(Track {
+            id: "track_now_01".into(),
+            duration: 240.0,
+            source: "https://music.youtube.com/watch?v=track_now_01".into(),
+            ..Default::default()
+        });
+        app.heatmap_request = 2;
+        let sample = services::best_part::Heatmap {
+            segment_ms: 2_400,
+            intensity: (0..100)
+                .map(|i| if (40..=50).contains(&i) { 0.85 } else { 0.4 })
+                .collect(),
+        };
+
+        // Older request id for the same key is ignored.
+        deliver(
+            &mut app,
+            Event::Heatmap(1, "track_now_01".into(), Ok(Some(sample.clone()))),
+        );
+        assert!(app.heatmap.is_none());
+
+        // Matching request id but wrong track key is ignored.
+        deliver(
+            &mut app,
+            Event::Heatmap(2, "other_track".into(), Ok(Some(sample.clone()))),
+        );
+        assert!(app.heatmap.is_none());
+
+        // Matching request id and track key stores the heatmap and resolves best_part_start.
+        deliver(
+            &mut app,
+            Event::Heatmap(2, "track_now_01".into(), Ok(Some(sample))),
+        );
+        let best = app.best_part_start().expect("best part from heatmap");
+        assert_eq!(best.source, services::best_part::BestPartSource::Heatmap);
+
+        // Failed heatmap fetch produces no toast.
+        app.heatmap_request = 3;
+        deliver(
+            &mut app,
+            Event::Heatmap(3, "track_now_01".into(), Err("offline".into())),
+        );
+        assert!(app.toast_queue.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -8289,5 +8696,402 @@ mod cover_tests {
     fn a_cover_that_fails_to_load_shows_no_warning_sign() {
         let text = painted_text("https://example.invalid/cover.jpg");
         assert!(!text.contains('⚠'), "painted {text:?}");
+    }
+}
+
+#[cfg(test)]
+mod sleep_timer_tests {
+    use super::*;
+
+    fn app() -> YTDugem {
+        let path = std::env::temp_dir()
+            .join("ytdugem-sleep-tests-no-data")
+            .join("library.json");
+        let stats = stats_page::Stats::load(&path);
+        YTDugem::with_parts(
+            Library::default(),
+            path,
+            true,
+            String::new(),
+            None,
+            stats,
+            Integrations::new(),
+        )
+    }
+
+    #[test]
+    fn sleep_fade_gain_ramps_smoothly_over_final_30_seconds() {
+        assert_eq!(sleep_fade_gain(Duration::from_secs(60)), 1.0);
+        assert_eq!(sleep_fade_gain(Duration::from_secs(30)), 1.0);
+        assert!((sleep_fade_gain(Duration::from_secs(15)) - 0.5).abs() < 1e-9);
+        assert!((sleep_fade_gain(Duration::from_secs(6)) - 0.2).abs() < 1e-9);
+        assert_eq!(sleep_fade_gain(Duration::ZERO), 0.0);
+    }
+
+    #[test]
+    fn parse_custom_sleep_minutes_enforces_range_and_format() {
+        assert_eq!(parse_custom_sleep_minutes("5"), Some(5));
+        assert_eq!(parse_custom_sleep_minutes("720"), Some(720));
+        assert_eq!(parse_custom_sleep_minutes(" 45 "), Some(45));
+
+        assert_eq!(parse_custom_sleep_minutes("0"), None);
+        assert_eq!(parse_custom_sleep_minutes("4"), None);
+        assert_eq!(parse_custom_sleep_minutes("721"), None);
+        assert_eq!(parse_custom_sleep_minutes("-5"), None);
+        assert_eq!(parse_custom_sleep_minutes("+15"), None);
+        assert_eq!(parse_custom_sleep_minutes("15.5"), None);
+        assert_eq!(parse_custom_sleep_minutes("abc"), None);
+        assert_eq!(parse_custom_sleep_minutes("15m"), None);
+        assert_eq!(parse_custom_sleep_minutes(""), None);
+        assert_eq!(parse_custom_sleep_minutes("   \t\n "), None);
+    }
+
+    #[test]
+    fn countdown_records_fading_from_only_inside_final_30_seconds() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(60);
+        let mut timer = SleepTimer::Countdown {
+            deadline,
+            fading_from: None,
+        };
+
+        assert_eq!(timer.step_fade(start + Duration::from_secs(10), 80.0), None);
+        assert!(matches!(
+            timer,
+            SleepTimer::Countdown {
+                fading_from: None,
+                ..
+            }
+        ));
+
+        let mid = timer
+            .step_fade(start + Duration::from_secs(45), 80.0)
+            .expect("should fade at 15s remaining");
+        assert!((mid - 40.0).abs() < 1e-9);
+        assert!(matches!(
+            timer,
+            SleepTimer::Countdown {
+                fading_from: Some(v),
+                ..
+            } if (v - 80.0).abs() < 1e-9
+        ));
+    }
+
+    #[test]
+    fn manual_volume_change_while_fading_updates_target_and_library() {
+        let mut app = app();
+        let now = Instant::now();
+        app.library.volume = 80.0;
+        app.sleep_timer = SleepTimer::Countdown {
+            deadline: now + Duration::from_secs(15),
+            fading_from: Some(80.0),
+        };
+        assert!((app.effective_player_volume(now) - 40.0).abs() < 1e-9);
+
+        app.set_volume(50.0);
+        assert_eq!(app.library.volume, 50.0);
+        assert!(matches!(
+            app.sleep_timer,
+            SleepTimer::Countdown {
+                fading_from: Some(v),
+                ..
+            } if (v - 50.0).abs() < 1e-9
+        ));
+        assert!((app.effective_player_volume(now) - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn countdown_expiry_transitions_to_off_preserves_volume_and_toasts() {
+        let mut app = app();
+        let now = Instant::now();
+        app.library.volume = 72.0;
+        app.loading = true;
+        app.sleep_timer = SleepTimer::Countdown {
+            deadline: now,
+            fading_from: Some(72.0),
+        };
+
+        app.step_sleep_timer(now, true);
+        assert_eq!(app.sleep_timer, SleepTimer::Off);
+        assert!(app.pause_when_ready);
+        assert_eq!(app.library.volume, 72.0);
+        assert!(app
+            .toast_queue
+            .iter()
+            .any(|t| t.text == "Sleep timer paused playback"));
+    }
+
+    #[test]
+    fn end_of_track_clears_and_stops_on_automatic_next() {
+        let mut app = app();
+        app.sleep_timer = SleepTimer::EndOfTrack;
+        app.status.paused = false;
+        app.status.ended = false;
+        app.next(true);
+        assert_eq!(app.sleep_timer, SleepTimer::Off);
+        assert!(app.status.paused);
+        assert!(app.status.ended);
+    }
+}
+
+#[cfg(test)]
+mod open_files_tests {
+    use super::*;
+
+    fn deliver(app: &mut YTDugem, event: Event) {
+        app.tx.send(event).unwrap();
+        app.events(&egui::Context::default());
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ytdugem-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_open_files_probes_valid_files_and_errors_when_none_open() {
+        let dir = temp_dir("load-open-files");
+        let first = dir.join("First Track.mp3");
+        let second = dir.join("Second Track.flac");
+        let missing = dir.join("Missing.mp3");
+        let non_audio = dir.join("Notes.txt");
+        std::fs::write(&first, b"x").unwrap();
+        std::fs::write(&second, b"x").unwrap();
+        std::fs::write(&non_audio, b"x").unwrap();
+
+        let tracks = load_open_files(&[first, missing.clone(), second]).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title, "First Track");
+        assert_eq!(tracks[1].title, "Second Track");
+
+        assert!(load_open_files(&[missing, non_audio]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opened_files_play_first_queue_rest_and_respect_corrupt_library() {
+        let dir = temp_dir("opened-files-corrupt");
+        let path = dir.join("library.json");
+        std::fs::write(&path, b"{ corrupt").unwrap();
+        let (library, message, read_only) = open_library(&path);
+        assert!(read_only);
+        let mut app = YTDugem::with_parts(
+            library,
+            path.clone(),
+            read_only,
+            message,
+            None,
+            stats_page::Stats::load(&path),
+            Integrations::new(),
+        );
+        app.library.lyrics_enabled = false;
+        app.open_files_request = 1;
+
+        // Stale response is dropped.
+        deliver(
+            &mut app,
+            Event::OpenedFiles(
+                0,
+                Ok(vec![Track {
+                    id: "stale".into(),
+                    source: "/nonexistent/stale.mp3".into(),
+                    ..Default::default()
+                }]),
+            ),
+        );
+        assert!(app.current.is_none());
+
+        let tracks = vec![
+            Track {
+                id: "1".into(),
+                title: "First".into(),
+                source: "/nonexistent/1.mp3".into(),
+                ..Default::default()
+            },
+            Track {
+                id: "2".into(),
+                title: "Second".into(),
+                source: "/nonexistent/2.mp3".into(),
+                ..Default::default()
+            },
+            Track {
+                id: "3".into(),
+                title: "Third".into(),
+                source: "/nonexistent/3.mp3".into(),
+                ..Default::default()
+            },
+        ];
+        deliver(&mut app, Event::OpenedFiles(1, Ok(tracks)));
+
+        assert_eq!(app.current.as_ref().map(|t| t.id.as_str()), Some("1"));
+        assert_eq!(
+            app.library
+                .queue
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "3"]
+        );
+        assert_eq!(app.now_origin, "Local files");
+
+        app.write_library(true);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ corrupt");
+
+        app.open_files_request += 1;
+        let err_id = app.open_files_request;
+        deliver(
+            &mut app,
+            Event::OpenedFiles(err_id, Err("Not a supported audio file".into())),
+        );
+        assert!(app
+            .toast_queue
+            .iter()
+            .any(|t| t.text == "Not a supported audio file"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opened_files_wait_for_tool_setup_before_probing() {
+        let dir = temp_dir("opened-files-tools-wait");
+        let path = dir.join("library.json");
+        let song = dir.join("Pending.mp3");
+        std::fs::write(&song, b"x").unwrap();
+
+        let mut app = YTDugem::with_parts(
+            Library::default(),
+            path.clone(),
+            true,
+            String::new(),
+            None,
+            stats_page::Stats::load(&path),
+            Integrations::new(),
+        );
+        app.library.lyrics_enabled = false;
+        app.tool_setup.missing = vec!["mpv".into()];
+        app = app.with_open_files(vec![song.clone()]);
+        assert_eq!(app.pending_open_files, vec![song]);
+        assert_eq!(app.open_files_request, 0);
+
+        // Failed tool setup keeps pending files waiting.
+        deliver(
+            &mut app,
+            Event::Tools(tool_setup::ToolEvent::Done(Err("offline".into()))),
+        );
+        assert_eq!(app.pending_open_files.len(), 1);
+        assert_eq!(app.open_files_request, 0);
+
+        // Completing tool setup drains pending files and dispatches the probe worker.
+        deliver(&mut app, Event::Tools(tool_setup::ToolEvent::Done(Ok(()))));
+        assert!(app.pending_open_files.is_empty());
+        assert_eq!(app.open_files_request, 1);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.current.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "pending opened file never arrived"
+            );
+            app.events(&egui::Context::default());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.current.as_ref().map(|t| t.title.as_str()),
+            Some("Pending")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod stream_settings_tests {
+    use super::*;
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    #[test]
+    fn settings_toggles_update_stream_options_and_invalidate_streams() {
+        let dir = std::env::temp_dir().join("ytdugem-stream-settings-test");
+        let path = dir.join("library.json");
+        let mut app = YTDugem::with_parts(
+            Library::default(),
+            path.clone(),
+            true,
+            String::new(),
+            None,
+            stats_page::Stats::load(&path),
+            Integrations::new(),
+        );
+        app.audio_devices_loaded = true;
+        app.navigate(Page::Settings);
+        app.settings_query = "YouTube Premium audio".into();
+
+        assert_eq!(
+            app.stream_options(),
+            crate::player::StreamOptions {
+                premium_audio: false,
+                prefer_music_only: false,
+            }
+        );
+
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(1440.0, 900.0))
+            .with_pixels_per_point(1.0)
+            .with_context_setup(|ctx| configure_style(ctx, store::Theme::Classic))
+            .build_ui_state(
+                |ui, app: &mut YTDugem| {
+                    let screen = ui.ctx().content_rect();
+                    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+                    ui.set_clip_rect(screen);
+                    app.draw(&mut ui);
+                },
+                app,
+            );
+        h.run_steps(2);
+
+        let initial_gen = h.state().prepare_generation;
+        h.get_by_role_and_label(egui::Role::CheckBox, "YouTube Premium audio")
+            .click();
+        h.run_steps(2);
+        assert!(h.state().library.youtube_premium_audio);
+        assert!(h.state().prepare_generation > initial_gen);
+
+        let after_premium_gen = h.state().prepare_generation;
+        h.state_mut().settings_query = "Prefer music-only version".into();
+        h.run_steps(2);
+        h.get_by_role_and_label(egui::Role::CheckBox, "Prefer music-only version")
+            .click();
+        h.run_steps(2);
+        assert!(h.state().library.prefer_music_only);
+        assert!(h.state().prepare_generation > after_premium_gen);
+        assert_eq!(
+            h.state().stream_options(),
+            crate::player::StreamOptions {
+                premium_audio: true,
+                prefer_music_only: true,
+            }
+        );
+
+        // Stale Prepared event from before invalidation must not clear a newer in-flight key.
+        let app = h.state_mut();
+        app.preparing = Some("new-track".into());
+        let current_gen = app.prepare_generation;
+        app.tx
+            .send(Event::Prepared(
+                current_gen.saturating_sub(1),
+                "new-track".into(),
+                None,
+            ))
+            .unwrap();
+        app.events(&egui::Context::default());
+        assert_eq!(app.preparing.as_deref(), Some("new-track"));
+
+        app.tx
+            .send(Event::Prepared(current_gen, "new-track".into(), None))
+            .unwrap();
+        app.events(&egui::Context::default());
+        assert_eq!(app.preparing, None);
     }
 }

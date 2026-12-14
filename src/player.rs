@@ -25,26 +25,104 @@ pub struct Stream {
     headers: Vec<(String, String)>,
 }
 
+/// Per-play resolution options derived from persisted settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamOptions {
+    pub premium_audio: bool,
+    pub prefer_music_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StreamKey {
+    id: String,
+    options: StreamOptions,
+    auth_generation: u64,
+}
+
 /// How long a resolved stream is reused (Meiro's `urlTTL`). YouTube's media URLs stay valid for
 /// hours; half an hour keeps replays, Previous and re-picks instant without leaning on that.
 const STREAM_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// Resolved streams by video ID, so playing a track again needs no request at all.
-static STREAMS: std::sync::Mutex<Vec<(String, Stream, Instant)>> =
+/// Resolved streams by `(video ID, options, auth generation)`, so playing a track again needs no
+/// request at all while isolating Premium / music-only / account routes.
+static STREAMS: std::sync::Mutex<Vec<(StreamKey, Stream, Instant)>> =
     std::sync::Mutex::new(Vec::new());
+
+static WARM_LAST: std::sync::Mutex<Option<(String, StreamOptions, u64, Instant)>> =
+    std::sync::Mutex::new(None);
+
+fn stream_key(id: &str, options: StreamOptions) -> StreamKey {
+    StreamKey {
+        id: id.to_owned(),
+        options,
+        auth_generation: crate::auth::generation(),
+    }
+}
+
+fn cache_stream(id: &str, options: StreamOptions, stream: &Stream) {
+    if let Ok(mut cache) = STREAMS.lock() {
+        let key = stream_key(id, options);
+        cache.retain(|(k, _, at)| *k != key && at.elapsed() < STREAM_TTL);
+        cache.push((key, stream.clone(), Instant::now()));
+    }
+}
 
 /// The fast-path stream for a YouTube source; `None` for anything else or when it cannot be
 /// resolved (playback then falls back to mpv's signed-in yt-dlp hook). Blocks; call off the GUI.
 ///
-/// In order, as Meiro resolves audio: a stream resolved in the last half hour; one InnerTube
-/// `player` request as the visionOS app (~0.2–0.4 s); yt-dlp with that same client (~3 s, it
-/// knows more ways to ask).
-pub fn resolve_stream(source: &str) -> Option<Stream> {
+/// When `options.prefer_music_only` is true, resolves any official audio-only counterpart first
+/// while caching under the requested video ID. When `options.premium_audio` is true and signed in,
+/// tries authenticated `WEB_REMIX` `player` for high-bitrate (~256 kbps) audio, then signed-in
+/// `yt-dlp`, falling back cleanly to the fast anonymous path if unavailable.
+pub fn resolve_stream(source: &str, options: StreamOptions) -> Option<Stream> {
     let id = video_id(source)?;
-    if let Some(stream) = cached_stream(&id) {
+    if let Some(stream) = cached_stream(&id, options) {
         return Some(stream);
     }
-    let stream = match crate::services::audio_stream(&id) {
+    let target_id = if options.prefer_music_only {
+        crate::services::resolve_music_only_id(&id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| id.clone())
+    } else {
+        id.clone()
+    };
+    let target_source = if target_id == id {
+        source.to_owned()
+    } else {
+        format!("https://music.youtube.com/watch?v={target_id}")
+    };
+    let stream = resolve_stream_for_target(&target_id, &target_source, options.premium_audio)?;
+    cache_stream(&id, options, &stream);
+    Some(stream)
+}
+
+fn resolve_stream_for_target(
+    target_id: &str,
+    target_source: &str,
+    premium_audio: bool,
+) -> Option<Stream> {
+    if premium_audio {
+        if let Some(session) = crate::auth::snapshot() {
+            if let Ok((url, _)) = crate::services::audio_stream_premium(target_id, &session) {
+                return Some(Stream {
+                    url,
+                    headers: vec![
+                        (
+                            "User-Agent".into(),
+                            crate::services::WEB_REMIX_USER_AGENT.into(),
+                        ),
+                        ("Origin".into(), "https://music.youtube.com".into()),
+                        ("Referer".into(), "https://music.youtube.com/".into()),
+                    ],
+                });
+            }
+            if let Some(stream) = resolve_youtube_authenticated(target_source) {
+                return Some(stream);
+            }
+        }
+    }
+    match crate::services::audio_stream(target_id) {
         Ok((url, _)) => Some(Stream {
             url,
             headers: vec![(
@@ -52,41 +130,40 @@ pub fn resolve_stream(source: &str) -> Option<Stream> {
                 crate::services::BROWSER_USER_AGENT.into(),
             )],
         }),
-        Err(_) => resolve_youtube(source),
-    }?;
-    if let Ok(mut cache) = STREAMS.lock() {
-        cache.retain(|(key, _, at)| *key != id && at.elapsed() < STREAM_TTL);
-        cache.push((id, stream.clone(), Instant::now()));
+        Err(_) => resolve_youtube(target_source),
     }
-    Some(stream)
 }
 
 /// Resolve `source` in the background, so choosing it soon after plays from the cache. One at a
 /// time, and a source is tried at most once a minute: a pointer sweeping down a list, or a track
 /// YouTube will not serve, must not turn into a stream of requests.
-pub fn warm_stream(source: &str) {
+pub fn warm_stream(source: &str, options: StreamOptions) {
     static BUSY: AtomicBool = AtomicBool::new(false);
-    static LAST: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
     let Some(id) = video_id(source) else { return };
-    if cached_stream(&id).is_some() {
+    if cached_stream(&id, options).is_some() {
         return;
     }
+    let auth_gen = crate::auth::generation();
     {
-        let Ok(mut last) = LAST.lock() else { return };
-        if last
-            .as_ref()
-            .is_some_and(|(key, at)| *key == id && at.elapsed() < Duration::from_secs(60))
-        {
+        let Ok(mut last) = WARM_LAST.lock() else {
+            return;
+        };
+        if last.as_ref().is_some_and(|(key, opts, gen, at)| {
+            *key == id
+                && *opts == options
+                && *gen == auth_gen
+                && at.elapsed() < Duration::from_secs(60)
+        }) {
             return;
         }
         if BUSY.swap(true, Ordering::AcqRel) {
             return;
         }
-        *last = Some((id, Instant::now()));
+        *last = Some((id, options, auth_gen, Instant::now()));
     }
     let source = source.to_owned();
     thread::spawn(move || {
-        let _ = resolve_stream(&source);
+        let _ = resolve_stream(&source, options);
         BUSY.store(false, Ordering::Release);
     });
 }
@@ -94,15 +171,27 @@ pub fn warm_stream(source: &str) {
 /// Drop a cached stream that turned out not to play, so the next try resolves it afresh.
 pub fn forget_stream(source: &str) {
     if let (Some(id), Ok(mut cache)) = (video_id(source), STREAMS.lock()) {
-        cache.retain(|(key, _, _)| *key != id);
+        cache.retain(|(key, _, _)| key.id != id);
     }
 }
 
-fn cached_stream(id: &str) -> Option<Stream> {
+/// Drops all cached streams and hover-warm cooldowns (e.g. when playback options or the active
+/// account change).
+pub fn clear_streams() {
+    if let Ok(mut cache) = STREAMS.lock() {
+        cache.clear();
+    }
+    if let Ok(mut last) = WARM_LAST.lock() {
+        *last = None;
+    }
+}
+
+fn cached_stream(id: &str, options: StreamOptions) -> Option<Stream> {
+    let want = stream_key(id, options);
     let cache = STREAMS.lock().ok()?;
     cache
         .iter()
-        .find(|(key, _, at)| key == id && at.elapsed() < STREAM_TTL)
+        .find(|(key, _, at)| *key == want && at.elapsed() < STREAM_TTL)
         .map(|(_, stream, _)| stream.clone())
 }
 
@@ -124,6 +213,20 @@ fn video_id(source: &str) -> Option<String> {
 /// play (age-restricted, members-only, private) returns `None`, and the caller falls back to the
 /// signed-in hook.
 fn resolve_youtube(source: &str) -> Option<Stream> {
+    resolve_youtube_with_cookies(source, None)
+}
+
+/// Signed-in yt-dlp extraction without the `visionos` client override so YouTube serves
+/// Premium high-bitrate formats (itag 774 / 141) when the signed-in account holds Premium.
+fn resolve_youtube_authenticated(source: &str) -> Option<Stream> {
+    let cookies = crate::auth::cookie_file().ok()??;
+    resolve_youtube_with_cookies(source, Some(cookies.path()))
+}
+
+fn resolve_youtube_with_cookies(
+    source: &str,
+    cookie_path: Option<&std::path::Path>,
+) -> Option<Stream> {
     let ytdlp = std::env::var_os("BITCHORD_YTDLP").unwrap_or_else(|| "yt-dlp".into());
     let mut cmd = Command::new(ytdlp);
     #[cfg(windows)]
@@ -131,18 +234,20 @@ fn resolve_youtube(source: &str) -> Option<Stream> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
+    cmd.args([
+        "-J",
+        "--no-playlist",
+        "--no-warnings",
+        "-f",
+        "bestaudio/best",
+    ]);
+    if let Some(cookies) = cookie_path {
+        cmd.arg("--cookies").arg(cookies);
+    } else {
+        cmd.args(["--extractor-args", "youtube:player_client=visionos"]);
+    }
     let mut child = cmd
-        .args([
-            "-J",
-            "--no-playlist",
-            "--no-warnings",
-            "-f",
-            "bestaudio/best",
-            "--extractor-args",
-            "youtube:player_client=visionos",
-            "--",
-            source,
-        ])
+        .args(["--", source])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -318,7 +423,126 @@ fn device_present(device: &str) -> Option<bool> {
     Some(present)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioTelemetry {
+    pub codec: String,
+    pub container: String,
+    pub bitrate_kbps: Option<u32>,
+    pub source_sample_rate: u32,
+    pub source_format: String,
+    pub source_channels: String,
+    pub out_sample_rate: u32,
+    pub out_format: String,
+    pub out_channels: String,
+    pub backend: String,
+}
+
+impl AudioTelemetry {
+    /// Human-readable bit depth for an mpv sample format string (`s16`, `s24`, `floatp`, ...).
+    pub fn bit_depth_label(fmt: &str) -> Option<&'static str> {
+        match fmt.trim().to_ascii_lowercase().as_str() {
+            "u8" | "u8p" => Some("8-bit"),
+            "s16" | "s16p" => Some("16-bit"),
+            "s24" | "s24p" => Some("24-bit"),
+            "s32" | "s32p" => Some("32-bit"),
+            "float" | "floatp" => Some("32-bit float"),
+            "double" | "doublep" | "dbl" | "dblp" => Some("64-bit float"),
+            _ => None,
+        }
+    }
+
+    /// Concise source quality badge (e.g. `"FLAC 24-bit"`, `"OPUS 160k"`), or `None` before a codec
+    /// is reported.
+    pub fn quality_badge(&self) -> Option<String> {
+        let raw = self.codec.trim().to_ascii_lowercase();
+        if raw.is_empty() {
+            return None;
+        }
+        let (label, lossless): (std::borrow::Cow<'static, str>, bool) = match raw.as_str() {
+            "flac" => ("FLAC".into(), true),
+            "alac" => ("ALAC".into(), true),
+            "opus" => ("OPUS".into(), false),
+            "aac" => ("AAC".into(), false),
+            "mp3" | "mp3float" => ("MP3".into(), false),
+            "vorbis" => ("VORBIS".into(), false),
+            "wavpack" => ("WV".into(), true),
+            "ape" => ("APE".into(), true),
+            "tta" => ("TTA".into(), true),
+            "eac3" | "ec3" => ("E-AC-3".into(), false),
+            "ac3" => ("AC-3".into(), false),
+            "dts" | "dca" => ("DTS".into(), false),
+            s if s.starts_with("pcm_") => ("PCM".into(), true),
+            s if s.starts_with("dsd_") => ("DSD".into(), true),
+            _ => (raw.to_ascii_uppercase().into(), false),
+        };
+        if lossless {
+            if let Some(depth) = Self::bit_depth_label(&self.source_format) {
+                return Some(format!("{label} {depth}"));
+            }
+            return Some(label.into_owned());
+        }
+        match self.bitrate_kbps.filter(|&kbps| kbps > 0) {
+            Some(kbps) => Some(format!("{label} {kbps}k")),
+            None => Some(label.into_owned()),
+        }
+    }
+
+    /// Formats a sample rate in Hz as a concise kHz string (e.g. `48000` -> `"48 kHz"`, `44100` -> `"44.1 kHz"`).
+    pub fn format_sample_rate(hz: u32) -> String {
+        if hz == 0 {
+            return String::new();
+        }
+        if hz.is_multiple_of(1000) {
+            format!("{} kHz", hz / 1000)
+        } else if hz.is_multiple_of(100) {
+            format!("{:.1} kHz", f64::from(hz) / 1000.0)
+        } else {
+            format!("{:.2} kHz", f64::from(hz) / 1000.0)
+        }
+    }
+
+    pub fn source_format_summary(&self) -> Option<String> {
+        format_audio_params(
+            self.source_sample_rate,
+            &self.source_format,
+            &self.source_channels,
+        )
+    }
+
+    pub fn out_format_summary(&self) -> Option<String> {
+        format_audio_params(self.out_sample_rate, &self.out_format, &self.out_channels)
+    }
+}
+
+fn format_audio_params(sample_rate: u32, format: &str, channels: &str) -> Option<String> {
+    let mut parts = Vec::with_capacity(3);
+    if sample_rate > 0 {
+        parts.push(AudioTelemetry::format_sample_rate(sample_rate));
+    }
+    if let Some(depth) = AudioTelemetry::bit_depth_label(format) {
+        parts.push(depth.to_owned());
+    } else if !format.trim().is_empty() {
+        parts.push(format.trim().to_owned());
+    }
+    if !channels.trim().is_empty() {
+        parts.push(channels.trim().to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn parse_channels(data: &Value) -> String {
+    if let Some(ch) = data["channels"].as_str().filter(|s| !s.trim().is_empty()) {
+        return ch.trim().to_owned();
+    }
+    match data["channel-count"].as_u64() {
+        Some(1) => "mono".into(),
+        Some(2) => "stereo".into(),
+        Some(n) if n > 0 => format!("{n} ch"),
+        _ => String::new(),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayerStatus {
     pub position: f64,
     pub duration: f64,
@@ -330,6 +554,7 @@ pub struct PlayerStatus {
     pub speed: f64,
     pub audio_filter_count: usize,
     pub pending_commands: usize,
+    pub telemetry: AudioTelemetry,
 }
 
 pub struct Player {
@@ -382,7 +607,7 @@ impl Player {
         speed: f64,
         audio: &crate::store::AudioSettings,
     ) -> Result<()> {
-        self.load_prepared(source, None, volume, speed, audio)
+        self.load_prepared(source, None, volume, speed, audio, StreamOptions::default())
     }
 
     /// As [`Self::load_with_audio`], with a stream already resolved by [`resolve_stream`] (the
@@ -394,6 +619,7 @@ impl Player {
         volume: f64,
         speed: f64,
         audio: &crate::store::AudioSettings,
+        options: StreamOptions,
     ) -> Result<()> {
         self.stop();
         if source.trim().is_empty() {
@@ -443,7 +669,7 @@ impl Player {
         let device = audio.output_device.clone();
         let (present, stream) = std::thread::scope(|s| {
             let check = need_check.then(|| s.spawn(|| device_present(&device)));
-            let stream = prepared.or_else(|| resolve_stream(source));
+            let stream = prepared.or_else(|| resolve_stream(source, options));
             (check.and_then(|h| h.join().ok().flatten()), stream)
         });
         if present == Some(false) {
@@ -580,6 +806,10 @@ impl Player {
             "current-ao",
             "volume",
             "speed",
+            "audio-codec-name",
+            "audio-params",
+            "audio-bitrate",
+            "file-format",
         ]
         .iter()
         .enumerate()
@@ -745,7 +975,7 @@ impl Player {
         {
             self.status.errored = true;
         }
-        Some(self.status)
+        Some(self.status.clone())
     }
 
     pub fn stop(&mut self) {
@@ -818,11 +1048,37 @@ impl Player {
                     }
                 }
                 Some("audio-out-params") => {
-                    self.status.audio_sample_rate =
+                    let samplerate = v["data"]["samplerate"].as_u64().unwrap_or(0) as u32;
+                    self.status.audio_sample_rate = samplerate;
+                    self.status.telemetry.out_sample_rate = samplerate;
+                    self.status.telemetry.out_format =
+                        v["data"]["format"].as_str().unwrap_or("").to_owned();
+                    self.status.telemetry.out_channels = parse_channels(&v["data"]);
+                }
+                Some("audio-params") => {
+                    self.status.telemetry.source_sample_rate =
                         v["data"]["samplerate"].as_u64().unwrap_or(0) as u32;
+                    self.status.telemetry.source_format =
+                        v["data"]["format"].as_str().unwrap_or("").to_owned();
+                    self.status.telemetry.source_channels = parse_channels(&v["data"]);
+                }
+                Some("audio-codec-name") => {
+                    self.status.telemetry.codec = v["data"].as_str().unwrap_or("").to_owned();
+                }
+                Some("file-format") => {
+                    self.status.telemetry.container = v["data"].as_str().unwrap_or("").to_owned();
+                }
+                Some("audio-bitrate") => {
+                    self.status.telemetry.bitrate_kbps = v["data"]
+                        .as_f64()
+                        .filter(|b| b.is_finite() && *b > 0.0)
+                        .map(|b| (b / 1000.0).round() as u32)
+                        .filter(|&kbps| kbps > 0);
                 }
                 Some("current-ao") => {
-                    self.audio_backend = v["data"].as_str().unwrap_or("").to_owned();
+                    let backend = v["data"].as_str().unwrap_or("").to_owned();
+                    self.audio_backend = backend.clone();
+                    self.status.telemetry.backend = backend;
                 }
                 Some("volume") => {
                     if let Some(n) = v["data"].as_f64() {
@@ -1514,8 +1770,15 @@ mod tests {
         };
         let mut p = Player::new();
         let started = Instant::now();
-        p.load_prepared(file, Some(stream), 37.0, 1.5, &Default::default())
-            .unwrap();
+        p.load_prepared(
+            file,
+            Some(stream),
+            37.0,
+            1.5,
+            &Default::default(),
+            StreamOptions::default(),
+        )
+        .unwrap();
         let loaded = started.elapsed();
         assert!(
             SPARE.lock().unwrap().is_none(),
@@ -1561,7 +1824,7 @@ mod tests {
                     panic!("mpv rejected a test command: {error}");
                 }
                 assert!(!s.errored, "mpv could not decode test audio");
-                if condition(s) && s.pending_commands == 0 {
+                if condition(s.clone()) && s.pending_commands == 0 {
                     return s;
                 }
                 assert!(
@@ -1633,7 +1896,8 @@ mod tests {
         let a = "https://music.youtube.com/watch?v=4D7u5KF7SP8";
         let b = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
         let started = Instant::now();
-        let stream = resolve_stream(b).expect("fast-path resolution failed");
+        let stream =
+            resolve_stream(b, StreamOptions::default()).expect("fast-path resolution failed");
         println!("prepare: {:.2}s", started.elapsed().as_secs_f32());
 
         let mut outgoing = Player::new();
@@ -1644,7 +1908,14 @@ mod tests {
         let started = Instant::now();
         let mut incoming = Player::new();
         incoming
-            .load_prepared(b, Some(stream), 0.0, 1.0, &Default::default())
+            .load_prepared(
+                b,
+                Some(stream),
+                0.0,
+                1.0,
+                &Default::default(),
+                StreamOptions::default(),
+            )
             .unwrap();
         audible(&mut incoming, Instant::now() + Duration::from_secs(20));
         let open = started.elapsed().as_secs_f32();
@@ -1690,14 +1961,15 @@ mod tests {
     #[ignore = "requires internet access to YouTube Music"]
     fn a_warmed_track_resolves_from_the_cache() {
         let source = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
-        super::warm_stream(source);
+        let options = StreamOptions::default();
+        super::warm_stream(source, options);
         let until = Instant::now() + Duration::from_secs(20);
-        while super::cached_stream("dQw4w9WgXcQ").is_none() {
+        while super::cached_stream("dQw4w9WgXcQ", options).is_none() {
             assert!(Instant::now() < until, "warming never cached the stream");
             thread::sleep(Duration::from_millis(20));
         }
         let started = Instant::now();
-        assert!(resolve_stream(source).is_some());
+        assert!(resolve_stream(source, options).is_some());
         assert!(started.elapsed() < Duration::from_millis(5));
     }
 
@@ -1706,13 +1978,21 @@ mod tests {
     fn selecting_a_track_to_audible_audio() {
         std::env::set_var("BITCHORD_AUDIO_OUTPUT", "null");
         let source = "https://music.youtube.com/watch?v=4D7u5KF7SP8";
+        let options = StreamOptions::default();
         for label in ["cold", "cached"] {
             let started = Instant::now();
-            let stream = resolve_stream(source).expect("resolve failed");
+            let stream = resolve_stream(source, options).expect("resolve failed");
             let resolved = started.elapsed().as_secs_f32();
             let mut p = Player::new();
-            p.load_prepared(source, Some(stream), 50.0, 1.0, &Default::default())
-                .unwrap();
+            p.load_prepared(
+                source,
+                Some(stream),
+                50.0,
+                1.0,
+                &Default::default(),
+                options,
+            )
+            .unwrap();
             let until = Instant::now() + Duration::from_secs(20);
             loop {
                 let s = p.poll().expect("mpv exited");
@@ -1796,5 +2076,298 @@ mod tests {
         };
         assert!(status.ended);
         assert!(!status.errored);
+    }
+
+    #[test]
+    fn attach_observes_audio_telemetry_properties() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Read for Capture {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut player = Player::new();
+        player
+            .attach(
+                Capture(buf.clone()),
+                Capture(Arc::new(Mutex::new(Vec::new()))),
+            )
+            .unwrap();
+        let sent = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        for prop in [
+            "audio-codec-name",
+            "audio-params",
+            "audio-out-params",
+            "audio-bitrate",
+            "file-format",
+            "current-ao",
+        ] {
+            assert!(
+                sent.contains(&format!("\"{prop}\"")),
+                "missing observe_property for {prop}: {sent}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_event_populates_audio_telemetry() {
+        let mut p = Player::new();
+        p.apply_event(&json!({
+            "event": "property-change",
+            "name": "audio-codec-name",
+            "data": "opus"
+        }));
+        p.apply_event(&json!({
+            "event": "property-change",
+            "name": "file-format",
+            "data": "matroska,webm"
+        }));
+        p.apply_event(&json!({
+            "event": "property-change",
+            "name": "audio-bitrate",
+            "data": 159840.0
+        }));
+        p.apply_event(&json!({
+            "event": "property-change",
+            "name": "audio-params",
+            "data": {"samplerate": 48000, "format": "floatp", "channels": "stereo", "channel-count": 2}
+        }));
+        p.apply_event(&json!({
+            "event": "property-change",
+            "name": "audio-out-params",
+            "data": {"samplerate": 44100, "format": "s24", "channel-count": 2}
+        }));
+        p.apply_event(&json!({
+            "event": "property-change",
+            "name": "current-ao",
+            "data": "wasapi"
+        }));
+
+        assert_eq!(p.status.audio_sample_rate, 44100);
+        assert_eq!(p.audio_backend(), "wasapi");
+        assert_eq!(
+            p.status.telemetry,
+            AudioTelemetry {
+                codec: "opus".into(),
+                container: "matroska,webm".into(),
+                bitrate_kbps: Some(160),
+                source_sample_rate: 48000,
+                source_format: "floatp".into(),
+                source_channels: "stereo".into(),
+                out_sample_rate: 44100,
+                out_format: "s24".into(),
+                out_channels: "stereo".into(),
+                backend: "wasapi".into(),
+            }
+        );
+
+        // Null bitrate clears cleanly; VBR integer bps rounds properly.
+        p.apply_event(&json!({
+            "event": "property-change",
+            "name": "audio-bitrate",
+            "data": null
+        }));
+        assert_eq!(p.status.telemetry.bitrate_kbps, None);
+
+        p.apply_event(&json!({
+            "event": "property-change",
+            "name": "audio-bitrate",
+            "data": 319985
+        }));
+        assert_eq!(p.status.telemetry.bitrate_kbps, Some(320));
+    }
+
+    #[test]
+    fn telemetry_bit_depth_and_quality_badge_variants() {
+        assert_eq!(AudioTelemetry::bit_depth_label("s16"), Some("16-bit"));
+        assert_eq!(AudioTelemetry::bit_depth_label("s16p"), Some("16-bit"));
+        assert_eq!(AudioTelemetry::bit_depth_label("s24"), Some("24-bit"));
+        assert_eq!(AudioTelemetry::bit_depth_label("s32"), Some("32-bit"));
+        assert_eq!(AudioTelemetry::bit_depth_label("s32p"), Some("32-bit"));
+        assert_eq!(
+            AudioTelemetry::bit_depth_label("float"),
+            Some("32-bit float")
+        );
+        assert_eq!(
+            AudioTelemetry::bit_depth_label("floatp"),
+            Some("32-bit float")
+        );
+        assert_eq!(AudioTelemetry::bit_depth_label(""), None);
+        assert_eq!(AudioTelemetry::bit_depth_label("unknown"), None);
+
+        assert_eq!(AudioTelemetry::default().quality_badge(), None);
+
+        assert_eq!(
+            AudioTelemetry {
+                codec: "flac".into(),
+                source_format: "s24".into(),
+                bitrate_kbps: Some(1800),
+                ..Default::default()
+            }
+            .quality_badge()
+            .as_deref(),
+            Some("FLAC 24-bit")
+        );
+        assert_eq!(
+            AudioTelemetry {
+                codec: "flac".into(),
+                ..Default::default()
+            }
+            .quality_badge()
+            .as_deref(),
+            Some("FLAC")
+        );
+        assert_eq!(
+            AudioTelemetry {
+                codec: "alac".into(),
+                ..Default::default()
+            }
+            .quality_badge()
+            .as_deref(),
+            Some("ALAC")
+        );
+        assert_eq!(
+            AudioTelemetry {
+                codec: "pcm_s16le".into(),
+                ..Default::default()
+            }
+            .quality_badge()
+            .as_deref(),
+            Some("PCM")
+        );
+        assert_eq!(
+            AudioTelemetry {
+                codec: "opus".into(),
+                source_format: "floatp".into(),
+                bitrate_kbps: Some(256),
+                ..Default::default()
+            }
+            .quality_badge()
+            .as_deref(),
+            Some("OPUS 256k")
+        );
+        assert_eq!(
+            AudioTelemetry {
+                codec: "opus".into(),
+                bitrate_kbps: Some(160),
+                ..Default::default()
+            }
+            .quality_badge()
+            .as_deref(),
+            Some("OPUS 160k")
+        );
+        assert_eq!(
+            AudioTelemetry {
+                codec: "aac".into(),
+                bitrate_kbps: Some(128),
+                ..Default::default()
+            }
+            .quality_badge()
+            .as_deref(),
+            Some("AAC 128k")
+        );
+        assert_eq!(
+            AudioTelemetry {
+                codec: "mp3".into(),
+                bitrate_kbps: Some(320),
+                ..Default::default()
+            }
+            .quality_badge()
+            .as_deref(),
+            Some("MP3 320k")
+        );
+        assert_eq!(
+            AudioTelemetry {
+                codec: "opus".into(),
+                ..Default::default()
+            }
+            .quality_badge()
+            .as_deref(),
+            Some("OPUS")
+        );
+
+        let full = AudioTelemetry {
+            source_sample_rate: 44100,
+            source_format: "s16p".into(),
+            source_channels: "stereo".into(),
+            out_sample_rate: 48000,
+            out_format: "floatp".into(),
+            out_channels: "stereo".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            full.source_format_summary().as_deref(),
+            Some("44.1 kHz · 16-bit · stereo")
+        );
+        assert_eq!(
+            full.out_format_summary().as_deref(),
+            Some("48 kHz · 32-bit float · stereo")
+        );
+    }
+
+    #[test]
+    fn stream_cache_isolates_options_and_clears_cleanly() {
+        let id = "cacheIso001";
+        let source = "https://music.youtube.com/watch?v=cacheIso001";
+        let standard_opts = StreamOptions {
+            premium_audio: false,
+            prefer_music_only: false,
+        };
+        let premium_opts = StreamOptions {
+            premium_audio: true,
+            prefer_music_only: false,
+        };
+        let music_only_opts = StreamOptions {
+            premium_audio: false,
+            prefer_music_only: true,
+        };
+        let standard_stream = Stream {
+            url: "https://example.invalid/standard".into(),
+            headers: vec![],
+        };
+        let premium_stream = Stream {
+            url: "https://example.invalid/premium".into(),
+            headers: vec![],
+        };
+
+        super::clear_streams();
+        super::cache_stream(id, standard_opts, &standard_stream);
+        assert_eq!(
+            super::cached_stream(id, standard_opts),
+            Some(standard_stream.clone())
+        );
+        assert_eq!(super::cached_stream(id, premium_opts), None);
+        assert_eq!(super::cached_stream(id, music_only_opts), None);
+
+        super::cache_stream(id, premium_opts, &premium_stream);
+        assert_eq!(
+            super::cached_stream(id, standard_opts),
+            Some(standard_stream)
+        );
+        assert_eq!(
+            super::cached_stream(id, premium_opts),
+            Some(premium_stream.clone())
+        );
+
+        super::forget_stream(source);
+        assert_eq!(super::cached_stream(id, standard_opts), None);
+        assert_eq!(super::cached_stream(id, premium_opts), None);
+
+        super::cache_stream(id, premium_opts, &premium_stream);
+        super::clear_streams();
+        assert_eq!(super::cached_stream(id, premium_opts), None);
     }
 }

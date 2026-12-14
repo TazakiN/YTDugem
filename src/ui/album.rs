@@ -184,7 +184,7 @@ impl YTDugem {
     ) -> bool {
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), egui::Sense::click());
-        warm_on_hover(ui, &response, track);
+        warm_on_hover(ui, &response, track, self.stream_options());
         let active = self
             .current
             .as_ref()

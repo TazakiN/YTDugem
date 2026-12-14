@@ -63,11 +63,16 @@ fn main() -> eframe::Result {
         );
     }
     let after_update = args.iter().any(|s| s == update::AFTER_UPDATE);
+    let open_files = collect_open_files(args.get(1..).unwrap_or(&[]));
     let (_instance, startup_warning) = match lock_instance(after_update) {
         Ok(locked) => locked,
         // Already running, perhaps hidden in the tray: show that window instead.
         #[cfg(windows)]
-        Err(_) if !after_update && tray::show_running(&store::data_path()) => return Ok(()),
+        Err(_)
+            if !after_update && tray::show_running_with_files(&store::data_path(), &open_files) =>
+        {
+            return Ok(())
+        }
         Err(e) => {
             show_fatal(&format!("{e:#}"));
             return Err(eframe::Error::AppCreation(e.into()));
@@ -120,10 +125,53 @@ fn main() -> eframe::Result {
                     .with_artist_open(open_artist)
                     .with_updated(after_update)
                     .with_startup_warning(startup_warning)
-                    .with_tool_setup(missing_tools),
+                    .with_tool_setup(missing_tools)
+                    .with_open_files(open_files),
             ))
         }),
     )
+}
+
+/// Collect positional CLI arguments that name existing supported audio files, ignoring known
+/// flags and flag values (`--screenshot`, `--screenshot-artist`). Relative paths are made absolute
+/// so a second instance launched from another directory hands off reachable paths.
+fn collect_open_files(args: &[std::ffi::OsString]) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut i = 0;
+    let mut end_of_flags = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if !end_of_flags {
+            if arg == "--" {
+                end_of_flags = true;
+                i += 1;
+                continue;
+            }
+            if arg == "--screenshot" || arg == "--screenshot-artist" {
+                i += 2;
+                continue;
+            }
+            if arg == "--check-playback"
+                || arg == "--screenshot-player"
+                || arg == "--screenshot-playing"
+                || arg == update::AFTER_UPDATE
+            {
+                i += 1;
+                continue;
+            }
+        }
+        let path = std::path::PathBuf::from(arg);
+        if path.is_file() && services::is_audio(&path) {
+            let resolved = if path.is_relative() {
+                std::path::absolute(&path).unwrap_or(path)
+            } else {
+                path
+            };
+            files.push(resolved);
+        }
+        i += 1;
+    }
+    files
 }
 
 /// One app per library. Restarted by an update, the old app may still be closing: wait for it.
@@ -185,5 +233,67 @@ fn lock_retrying(path: &std::path::Path, after_update: bool) -> anyhow::Result<s
             }
             result => return result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn collect_open_files_filters_flags_and_non_audio_paths() {
+        let dir = std::env::temp_dir().join(format!("ytdugem-cli-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder.mp3")).unwrap();
+
+        let mp3 = dir.join("01 song.mp3");
+        let flac = dir.join("02 track.FLAC");
+        let after_marker = dir.join("--screenshot-player");
+        let text = dir.join("notes.txt");
+        let flag_value = dir.join("ignored.mp3");
+        let missing = dir.join("missing.opus");
+        for file in [&mp3, &flac, &after_marker, &text, &flag_value] {
+            std::fs::write(file, b"x").unwrap();
+        }
+
+        let args = vec![
+            OsString::from("--check-playback"),
+            OsString::from("--screenshot"),
+            flag_value.as_os_str().to_owned(),
+            OsString::from("--screenshot-artist"),
+            flag_value.as_os_str().to_owned(),
+            OsString::from("--screenshot-player"),
+            OsString::from("--screenshot-playing"),
+            OsString::from(update::AFTER_UPDATE),
+            mp3.as_os_str().to_owned(),
+            text.as_os_str().to_owned(),
+            dir.join("folder.mp3").as_os_str().to_owned(),
+            missing.as_os_str().to_owned(),
+            flac.as_os_str().to_owned(),
+            OsString::from("--"),
+            after_marker.as_os_str().to_owned(),
+        ];
+
+        assert_eq!(collect_open_files(&args), vec![mp3, flac]);
+
+        // Dangling `--screenshot` at the end does not panic.
+        assert!(collect_open_files(&[OsString::from("--screenshot")]).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_open_files_treats_post_double_dash_audio_as_file() {
+        let dir = std::env::temp_dir().join(format!("ytdugem-cli-dd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let weird_audio = dir.join("--after-update.opus");
+        std::fs::write(&weird_audio, b"x").unwrap();
+
+        let args = vec![OsString::from("--"), weird_audio.as_os_str().to_owned()];
+        assert_eq!(collect_open_files(&args), vec![weird_audio]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
