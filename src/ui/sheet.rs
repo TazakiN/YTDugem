@@ -279,16 +279,21 @@ impl YTDugem {
             0.3,
         );
         let art = Rect::from_center_size(art_area.center(), Vec2::splat(side * scale));
-        self.sheet_artwork(ui, art);
+        let drawn_art = self.sheet_artwork(ui, art);
         // With a panel up the sleeve is the way back to the player.
         if self.tab != PlayerPane::Main {
             let r = ui
-                .interact(art, ui.scope_id().with("sheet-art"), egui::Sense::click())
+                .interact(
+                    drawn_art,
+                    ui.scope_id().with("sheet-art"),
+                    egui::Sense::click(),
+                )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if r.clicked() {
                 self.tab = PlayerPane::Main;
             }
         }
+        self.best_part_pill(ui, drawn_art);
         self.sheet_actions(ui, actions);
 
         // Right column: one of three panes.
@@ -413,7 +418,7 @@ impl YTDugem {
         }
     }
 
-    fn sheet_artwork(&self, ui: &mut egui::Ui, art: Rect) {
+    fn sheet_artwork(&self, ui: &mut egui::Ui, art: Rect) -> Rect {
         let radius = 10.0;
         match (&self.cover, &self.current) {
             (Some(tex), _) => {
@@ -432,9 +437,13 @@ impl YTDugem {
                     .fit_to_exact_size(art.size())
                     .corner_radius(radius)
                     .paint_at(ui, art);
+                art
             }
             // Optimistic: the list's thumbnail stands in until the full artwork arrives.
-            (None, Some(t)) => draw_image(ui, &t.thumbnail, art, None),
+            (None, Some(t)) => {
+                draw_image(ui, &t.thumbnail, art, None);
+                art
+            }
             (None, None) => {
                 ui.painter()
                     .rect_filled(art, radius, Color32::from_black_alpha(46));
@@ -444,6 +453,87 @@ impl YTDugem {
                     art.shrink(art.width() * 0.32),
                     Color32::from_white_alpha(90),
                 );
+                art
+            }
+        }
+    }
+
+    /// Compact translucent pill in the bottom-right corner of the artwork sleeve to jump straight
+    /// to the song's detected best part (YouTube heatmap peak or synced-lyrics chorus).
+    fn best_part_pill(&mut self, ui: &mut egui::Ui, art: Rect) {
+        let Some(bp) = self.best_part_start() else {
+            return;
+        };
+        if art.width() < 110.0 || art.height() < 56.0 {
+            return;
+        }
+        let font = FontId::new(12.0, egui::FontFamily::Name("bold".into()));
+        let label = "Best part";
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), WHITE);
+        let icon_size = 13.0;
+        let gap = 5.0;
+        let pad_x = 11.0;
+        let height = 28.0;
+        let margin = 12.0;
+        let width =
+            (pad_x * 2.0 + icon_size + gap + galley.size().x).min(art.width() - margin * 2.0);
+        let pill = Rect::from_min_size(
+            Pos2::new(art.right() - margin - width, art.bottom() - margin - height),
+            Vec2::new(width, height),
+        );
+        let timestamp = clock(bp.start_secs);
+        let source_label = match bp.source {
+            services::best_part::BestPartSource::Heatmap => "most replayed",
+            services::best_part::BestPartSource::Lyrics => "chorus",
+        };
+        let tooltip = format!("Jump to {timestamp} ({source_label})");
+        let response = ui
+            .interact(
+                pill,
+                ui.scope_id().with("sheet-best-part"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(&tooltip);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+        let fill = Color32::from_black_alpha(if pressed {
+            195
+        } else if hovered {
+            175
+        } else {
+            145
+        });
+        let rim = Color32::from_white_alpha(if hovered { 100 } else { 55 });
+        ui.painter().rect(
+            pill,
+            height / 2.0,
+            fill,
+            Stroke::new(1.0, rim),
+            egui::StrokeKind::Inside,
+        );
+        let fg = Color32::from_white_alpha(if hovered { 255 } else { 235 });
+        let icon_rect = Rect::from_min_size(
+            Pos2::new(pill.left() + pad_x, pill.center().y - icon_size / 2.0),
+            Vec2::splat(icon_size),
+        );
+        widgets::paint(ui.painter(), Icon::Waveform, icon_rect, fg);
+        ui.painter().text(
+            Pos2::new(icon_rect.right() + gap, pill.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            fg,
+        );
+        if response.clicked() && self.player.is_active() && !self.loading {
+            let r = self.player.seek(bp.start_secs);
+            let ok = r.is_ok();
+            self.report(r);
+            if ok {
+                self.toast_info(format!("Jumped to best part ({timestamp})"));
             }
         }
     }
@@ -734,13 +824,16 @@ impl YTDugem {
     fn main_pane(&mut self, ui: &mut egui::Ui, rect: Rect) {
         const CAPTION: f32 = 26.0;
         const CREDITS: f32 = 60.0;
+        const BADGE: f32 = 26.0;
         const STRIP: f32 = 34.0;
         const SCRUB: f32 = 44.0;
         const TRANSPORT: f32 = 96.0;
         const VOLUME: f32 = 32.0;
         let show_caption = self.current.is_some() && !self.now_origin.is_empty();
+        let show_badge = self.current.is_some();
         let height = if show_caption { CAPTION } else { 0.0 }
             + CREDITS
+            + if show_badge { BADGE } else { 0.0 }
             + 10.0
             + STRIP
             + SCRUB
@@ -766,7 +859,12 @@ impl YTDugem {
             y += CAPTION;
         }
         self.credits(ui, row(y, CREDITS));
-        y += CREDITS + 10.0;
+        y += CREDITS;
+        if show_badge {
+            self.quality_badge(ui, row(y, BADGE));
+            y += BADGE;
+        }
+        y += 10.0;
         self.lyric_strip(ui, row(y, STRIP));
         y += STRIP;
         self.scrubber(ui, row(y, SCRUB));
@@ -844,6 +942,52 @@ impl YTDugem {
                     LikeStatus::Like
                 });
             }
+        }
+    }
+
+    /// Subtle pill showing the measured stream quality; clicking opens Song Info & Stats for Nerds.
+    fn quality_badge(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let Some(label) = self.status.telemetry.quality_badge() else {
+            return;
+        };
+        let font = FontId::new(11.5, egui::FontFamily::Name("bold".into()));
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.clone(), font.clone(), WHITE);
+        let width = (galley.size().x + 18.0).min(rect.width());
+        let pill = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.center().y - 10.0),
+            Vec2::new(width, 20.0),
+        );
+        let response = ui
+            .interact(
+                pill,
+                ui.scope_id().with("sheet-quality-badge"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Song info & stats for nerds");
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        let hovered = response.hovered();
+        ui.painter().rect(
+            pill,
+            10.0,
+            Color32::from_white_alpha(if hovered { 38 } else { 20 }),
+            Stroke::new(
+                1.0,
+                Color32::from_white_alpha(if hovered { 75 } else { 36 }),
+            ),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            pill.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            font,
+            Color32::from_white_alpha(if hovered { 255 } else { 210 }),
+        );
+        if response.clicked() {
+            self.open_song_details();
         }
     }
 
@@ -1040,6 +1184,296 @@ impl YTDugem {
             }
         }
     }
+
+    pub(super) fn song_details_modal(&mut self, ctx: &egui::Context) {
+        if !self.song_details.open {
+            return;
+        }
+        let Some(track) = self.current.clone() else {
+            self.song_details.open = false;
+            return;
+        };
+        let youtube = is_youtube_track(&track);
+        let release_year = self
+            .song_info
+            .as_ref()
+            .filter(|(k, _)| k == track.key())
+            .and_then(|(_, info)| info.release_year.as_deref());
+        let details = self
+            .song_details
+            .details
+            .as_ref()
+            .and_then(|r| r.as_ref().ok());
+        let details_error = self
+            .song_details
+            .details
+            .as_ref()
+            .and_then(|r| r.as_ref().err());
+        let active_volume = if self.player.is_active() {
+            self.status.volume
+        } else {
+            self.library.volume
+        };
+        let active_speed = if self.status.speed > 0.0 {
+            self.status.speed
+        } else {
+            self.library.speed
+        };
+        let backend = if !self.status.telemetry.backend.is_empty() {
+            self.status.telemetry.backend.as_str()
+        } else {
+            self.player.audio_backend()
+        };
+        let sections = build_song_stats_sections(
+            &track,
+            self.duration(),
+            release_year,
+            details,
+            &self.status,
+            backend,
+            active_volume,
+            active_speed,
+        );
+        let summary = format_song_stats_summary(&sections);
+        let badge = self.status.telemetry.quality_badge();
+
+        let mut close = false;
+        let mut retry = false;
+        let mut copied = false;
+        let modal = egui::Modal::new(egui::Id::unique("song-info-stats"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                widgets::dialog_card().show(ui, |ui| {
+                    let width = 520.0_f32.min(ctx.content_rect().width() - 48.0).max(280.0);
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                    ui.horizontal(|ui| {
+                        ui.label(heading("Song info & stats", 21.0));
+                        if let Some(badge) = &badge {
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(badge)
+                                        .font(bold(11.5))
+                                        .color(Color32::from_rgb(178, 208, 158)),
+                                );
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("song-info-stats-scroll")
+                        .max_height((ctx.content_rect().height() * 0.65).max(200.0))
+                        .show(ui, |ui| {
+                            let label_width = (width * 0.28).clamp(96.0, 140.0);
+                            section_title(ui, "Song Info");
+                            for (label, value) in &sections.song_info {
+                                stat_row(ui, label_width, label, value);
+                            }
+
+                            if youtube {
+                                if self.song_details.loading {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Spinner::new().size(14.0));
+                                        muted(ui, "Loading credits…");
+                                    });
+                                } else if let Some(err_msg) = details_error {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        muted(ui, &format!("Credits unavailable: {err_msg}"));
+                                        if ui.small_button("Retry").clicked() {
+                                            retry = true;
+                                        }
+                                    });
+                                } else if !sections.credits.is_empty() {
+                                    ui.add_space(6.0);
+                                    section_title(ui, "Credits");
+                                    for (role, value) in &sections.credits {
+                                        stat_row(ui, label_width, role, value);
+                                    }
+                                }
+                            }
+
+                            ui.add_space(10.0);
+                            section_title(ui, "Stats for Nerds");
+                            for (label, value) in &sections.stats_for_nerds {
+                                stat_row(ui, label_width, label, value);
+                            }
+                        });
+
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::action(ui, widgets::Action::Ghost, "Close").clicked() {
+                            close = true;
+                        }
+                        if widgets::action(ui, widgets::Action::Secondary, "Copy").clicked() {
+                            ctx.copy_text(summary.clone());
+                            copied = true;
+                        }
+                    });
+                });
+            });
+
+        if copied {
+            self.toast_success("Stats copied");
+        }
+        if retry {
+            self.fetch_song_details(&track);
+        }
+        if close || modal.should_close() {
+            self.song_details.open = false;
+        }
+    }
+}
+
+struct SongStatsSections {
+    song_info: Vec<(&'static str, String)>,
+    credits: Vec<(String, String)>,
+    stats_for_nerds: Vec<(&'static str, String)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_song_stats_sections(
+    track: &Track,
+    duration_secs: f64,
+    release_year: Option<&str>,
+    details: Option<&services::SongDetails>,
+    status: &PlayerStatus,
+    backend: &str,
+    volume: f64,
+    speed: f64,
+) -> SongStatsSections {
+    let or_dash = |s: &str| {
+        let t = s.trim();
+        if t.is_empty() {
+            "—".to_owned()
+        } else {
+            t.to_owned()
+        }
+    };
+    let youtube = is_youtube_track(track);
+    let mut song_info = vec![
+        ("Title", or_dash(&track.title)),
+        ("Artist", or_dash(&track.artist)),
+        ("Album", or_dash(&track.album)),
+        (
+            "Duration",
+            if duration_secs > 0.0 {
+                clock(duration_secs)
+            } else {
+                "—".into()
+            },
+        ),
+        (
+            "Source",
+            if youtube {
+                "YouTube Music".into()
+            } else {
+                or_dash(&track.source)
+            },
+        ),
+    ];
+    if youtube {
+        song_info.push(("Video ID", or_dash(&track.id)));
+        let release = details
+            .and_then(|d| d.release_date.as_deref())
+            .or(release_year)
+            .unwrap_or("—")
+            .to_owned();
+        let views = details
+            .and_then(|d| d.view_count.as_deref())
+            .map(services::format_count)
+            .unwrap_or_else(|| "—".into());
+        song_info.push(("Release date", release));
+        song_info.push(("Plays / Views", views));
+    } else if let Some(ext) = std::path::Path::new(&track.source)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+    {
+        song_info.push(("File format", ext.to_ascii_uppercase()));
+    }
+
+    let credits = details.map(|d| d.credits.clone()).unwrap_or_default();
+
+    let t = &status.telemetry;
+    let out_format = t
+        .out_format_summary()
+        .or_else(|| {
+            (status.audio_sample_rate > 0).then(|| {
+                crate::player::AudioTelemetry::format_sample_rate(status.audio_sample_rate)
+            })
+        })
+        .unwrap_or_else(|| "—".into());
+    let stats_for_nerds = vec![
+        ("Codec", or_dash(&t.codec)),
+        ("Container", or_dash(&t.container)),
+        (
+            "Bitrate",
+            t.bitrate_kbps
+                .map_or_else(|| "—".into(), |k| format!("{k} kbps")),
+        ),
+        (
+            "Source format",
+            t.source_format_summary().unwrap_or_else(|| "—".into()),
+        ),
+        ("Output format", out_format),
+        ("Audio backend", or_dash(backend)),
+        (
+            "DSP filters",
+            format!("{} active", status.audio_filter_count),
+        ),
+        ("Volume & Speed", format!("{volume:.0}% · {speed:.2}x")),
+    ];
+
+    SongStatsSections {
+        song_info,
+        credits,
+        stats_for_nerds,
+    }
+}
+
+fn format_song_stats_summary(sections: &SongStatsSections) -> String {
+    let mut out = String::new();
+    out.push_str("Song Info\n");
+    for (k, v) in &sections.song_info {
+        out.push_str(&format!("{k}: {v}\n"));
+    }
+    if !sections.credits.is_empty() {
+        out.push_str("\nCredits\n");
+        for (k, v) in &sections.credits {
+            out.push_str(&format!("{k}: {v}\n"));
+        }
+    }
+    out.push_str("\nStats for Nerds\n");
+    for (k, v) in &sections.stats_for_nerds {
+        out.push_str(&format!("{k}: {v}\n"));
+    }
+    out.trim_end().to_owned()
+}
+
+fn section_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .font(bold(13.5))
+            .color(Color32::from_rgb(178, 208, 158)),
+    );
+    ui.add_space(2.0);
+}
+
+fn stat_row(ui: &mut egui::Ui, label_width: f32, label: &str, value: &str) {
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_width, 18.0),
+            egui::Layout::left_to_right(Align::TOP),
+            |ui| {
+                ui.add(egui::Label::new(RichText::new(label).color(MUTED).size(13.0)).wrap());
+            },
+        );
+        ui.add(egui::Label::new(RichText::new(value).color(WHITE).size(13.0)).wrap());
+    });
 }
 
 /// The translucent disc behind the like and menu glyphs (upstream `CircleGlyph`); `active`
@@ -1109,5 +1543,287 @@ mod tests {
     fn a_song_keeps_its_phrase() {
         assert_eq!(phrase(&INTRO_LINES, "abc"), phrase(&INTRO_LINES, "abc"));
         assert!(INTRO_LINES.contains(&phrase(&INTRO_LINES, "")));
+    }
+
+    #[test]
+    fn song_stats_summary_formats_youtube_and_local_tracks() {
+        let yt = Track {
+            id: "lYBUbBu4W08".into(),
+            title: "Track One".into(),
+            artist: "Artist A".into(),
+            album: "Album B".into(),
+            duration: 215.0,
+            source: "https://music.youtube.com/watch?v=lYBUbBu4W08".into(),
+            ..Default::default()
+        };
+        let details = services::SongDetails {
+            release_date: Some("1987-07-27".into()),
+            view_count: Some("1234567".into()),
+            credits: vec![("Producer".into(), "Jane Doe".into())],
+        };
+        let status = PlayerStatus {
+            audio_sample_rate: 48000,
+            audio_filter_count: 2,
+            telemetry: crate::player::AudioTelemetry {
+                codec: "opus".into(),
+                container: "matroska,webm".into(),
+                bitrate_kbps: Some(160),
+                source_sample_rate: 48000,
+                source_format: "floatp".into(),
+                source_channels: "stereo".into(),
+                out_sample_rate: 48000,
+                out_format: "s24".into(),
+                out_channels: "stereo".into(),
+                backend: "wasapi".into(),
+            },
+            ..Default::default()
+        };
+        let sections = build_song_stats_sections(
+            &yt,
+            215.0,
+            Some("1987"),
+            Some(&details),
+            &status,
+            "wasapi",
+            75.0,
+            1.25,
+        );
+        let text = format_song_stats_summary(&sections);
+        assert!(text.contains("Title: Track One"));
+        assert!(text.contains("Source: YouTube Music"));
+        assert!(text.contains("Release date: 1987-07-27"));
+        assert!(text.contains("Plays / Views: 1,234,567"));
+        assert!(text.contains("Producer: Jane Doe"));
+        assert!(text.contains("Codec: opus"));
+        assert!(text.contains("Bitrate: 160 kbps"));
+        assert!(text.contains("DSP filters: 2 active"));
+        assert!(text.contains("Volume & Speed: 75% · 1.25x"));
+
+        let local = Track {
+            id: "local1".into(),
+            title: "Local Track".into(),
+            artist: "Local Artist".into(),
+            album: "".into(),
+            duration: 180.0,
+            source: r"C:\Music\track.flac".into(),
+            ..Default::default()
+        };
+        let local_sections = build_song_stats_sections(
+            &local,
+            180.0,
+            None,
+            None,
+            &PlayerStatus::default(),
+            "",
+            100.0,
+            1.0,
+        );
+        let local_text = format_song_stats_summary(&local_sections);
+        assert!(local_text.contains(r"Source: C:\Music\track.flac"));
+        assert!(local_text.contains("File format: FLAC"));
+        assert!(!local_text.contains("Plays / Views:"));
+    }
+
+    #[test]
+    fn quality_badge_opens_song_details_modal_and_escape_closes_modal_before_sheet() {
+        use egui_kittest::{kittest::Queryable, Harness};
+
+        let path = std::env::temp_dir()
+            .join("ytdugem-sheet-badge-tests-no-data")
+            .join("library.json");
+        let stats = stats_page::Stats::load(&path);
+        let mut app = YTDugem::with_parts(
+            Library::default(),
+            path,
+            true,
+            String::new(),
+            None,
+            stats,
+            Integrations::new(),
+        );
+        app.page = Page::Local;
+        let track = Track {
+            id: "video01".into(),
+            title: "Kangen".into(),
+            artist: "Dewa 19".into(),
+            album: "Terbaik".into(),
+            duration: 240.0,
+            source: "https://music.youtube.com/watch?v=video01".into(),
+            ..Default::default()
+        };
+        app.current = Some(track.clone());
+        app.expanded = true;
+        // Pre-populate details for this track key so opening the modal makes zero network calls.
+        app.song_details.track_key = Some(track.key().to_owned());
+        app.song_details.details = Some(Ok(services::SongDetails {
+            release_date: Some("1992-05-01".into()),
+            view_count: Some("9876543".into()),
+            credits: vec![("Composer".into(), "Ahmad Dhani".into())],
+        }));
+
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_pixels_per_point(1.0)
+            .with_context_setup(|ctx| configure_style(ctx, store::Theme::Classic))
+            .build_ui_state(
+                |ui, app: &mut YTDugem| {
+                    let screen = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+                    child.set_clip_rect(screen);
+                    app.draw(&mut child);
+                },
+                app,
+            );
+        h.run_steps(30);
+
+        // No badge while codec is unreported.
+        assert!(h.query_by_label("OPUS 160k").is_none());
+
+        // Populate telemetry -> badge appears and opens the modal on click.
+        h.state_mut().status.telemetry = crate::player::AudioTelemetry {
+            codec: "opus".into(),
+            container: "matroska,webm".into(),
+            bitrate_kbps: Some(160),
+            source_sample_rate: 48000,
+            source_format: "floatp".into(),
+            source_channels: "stereo".into(),
+            out_sample_rate: 48000,
+            out_format: "s24".into(),
+            out_channels: "stereo".into(),
+            backend: "wasapi".into(),
+        };
+        h.run_steps(3);
+        h.get_by_label("OPUS 160k").click();
+        h.run_steps(3);
+
+        assert!(h.state().song_details.open);
+        assert!(h.query_by_label("Song info & stats").is_some());
+        assert!(h.query_by_label("1992-05-01").is_some());
+        assert!(h.query_by_label("9,876,543").is_some());
+        assert!(h.query_by_label("Ahmad Dhani").is_some());
+        assert!(h.query_by_label("wasapi").is_some());
+        assert!(h.query_by_label("Copy").is_some());
+
+        // Clicking Copy shows confirmation toast and leaves modal open.
+        h.get_by_label("Copy").click();
+        h.run_steps(2);
+        assert!(h.state().song_details.open);
+
+        // Escape closes the modal while keeping the expanded player open.
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(!h.state().song_details.open);
+        assert!(h.state().expanded);
+
+        // Next Escape closes the expanded player.
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(!h.state().expanded);
+    }
+
+    #[test]
+    fn best_part_pill_appears_for_heatmap_or_chorus_and_hides_without_signal() {
+        use egui_kittest::{kittest::Queryable, Harness};
+
+        let path = std::env::temp_dir()
+            .join("ytdugem-sheet-best-part-tests-no-data")
+            .join("library.json");
+        let stats = stats_page::Stats::load(&path);
+        let mut app = YTDugem::with_parts(
+            Library::default(),
+            path,
+            true,
+            String::new(),
+            None,
+            stats,
+            Integrations::new(),
+        );
+        app.page = Page::Local;
+        app.current = Some(Track {
+            id: "video01".into(),
+            title: "Kangen".into(),
+            artist: "Dewa 19".into(),
+            album: "Terbaik".into(),
+            duration: 240.0,
+            source: "https://music.youtube.com/watch?v=video01".into(),
+            ..Default::default()
+        });
+        app.expanded = true;
+
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_pixels_per_point(1.0)
+            .with_context_setup(|ctx| configure_style(ctx, store::Theme::Classic))
+            .build_ui_state(
+                |ui, app: &mut YTDugem| {
+                    let screen = ui.ctx().content_rect();
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+                    child.set_clip_rect(screen);
+                    app.draw(&mut child);
+                },
+                app,
+            );
+        h.run_steps(30);
+
+        // Hidden when neither heatmap nor repeated synced lyrics exist.
+        assert!(h.query_by_label("Best part").is_none());
+
+        // Synced lyrics with a repeated chorus reveal the Best part button.
+        let line = |time: f64, text: &str| LyricLine {
+            time,
+            text: text.into(),
+            words: vec![],
+            background: None,
+        };
+        h.state_mut().lyrics = vec![
+            line(10.0, "Verse line one"),
+            line(14.0, "Verse line two"),
+            line(30.0, "Hold on to me"),
+            line(34.0, "Never let go"),
+            line(70.0, "Hold on to me"),
+            line(74.0, "Never let go"),
+        ];
+        h.run_steps(3);
+        assert!(h.query_by_label("Best part").is_some());
+
+        // Unsynced lyrics (all 0.0) hide it again.
+        h.state_mut().lyrics = vec![
+            line(0.0, "Hold on to me"),
+            line(0.0, "Never let go"),
+            line(0.0, "Hold on to me"),
+            line(0.0, "Never let go"),
+        ];
+        h.run_steps(3);
+        assert!(h.query_by_label("Best part").is_none());
+
+        // A peaked heatmap for the current track shows it.
+        h.state_mut().heatmap = Some((
+            "video01".into(),
+            Some(services::best_part::Heatmap {
+                segment_ms: 2_400,
+                intensity: (0..100)
+                    .map(|i| if (40..=50).contains(&i) { 0.85 } else { 0.4 })
+                    .collect(),
+            }),
+        ));
+        h.run_steps(3);
+        h.get_by_label("Best part").click();
+        h.run_steps(2);
+        // Clicking while no mpv player is active does not produce an error toast.
+        assert!(h.state().toast_queue.is_empty());
+        assert!(h.state().toasts.is_empty());
+
+        // Short tracks (< 60s) hide the button even with a heatmap.
+        h.state_mut().current.as_mut().unwrap().duration = 45.0;
+        h.run_steps(3);
+        assert!(h.query_by_label("Best part").is_none());
+
+        // Restoring duration shows it again, and switching tracks ignores the old track's heatmap.
+        h.state_mut().current.as_mut().unwrap().duration = 240.0;
+        h.run_steps(3);
+        assert!(h.query_by_label("Best part").is_some());
+        h.state_mut().current.as_mut().unwrap().id = "video02".into();
+        h.run_steps(3);
+        assert!(h.query_by_label("Best part").is_none());
     }
 }

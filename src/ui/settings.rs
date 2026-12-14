@@ -186,6 +186,8 @@ impl YTDugem {
             "Playback speed",
             "Keep playing in the tray",
             "Skip non-music sections (SponsorBlock)",
+            "YouTube Premium audio",
+            "Prefer music-only version",
         ];
         if let Some(q) = group_query(&query, "Playback", &rows) {
             shown = true;
@@ -215,6 +217,32 @@ impl YTDugem {
                         if let Some(t) = self.current.clone() {
                             self.request_segments(&t);
                         }
+                        self.save();
+                    }
+                }
+                if hit(&q, rows[5]) {
+                    let mut on = self.library.youtube_premium_audio;
+                    if toggle_row(
+                        ui,
+                        rows[5],
+                        "Stream higher-bitrate (~256 kbps) audio when signed in with a YouTube Premium account",
+                        &mut on,
+                    ) {
+                        self.library.youtube_premium_audio = on;
+                        self.invalidate_streams();
+                        self.save();
+                    }
+                }
+                if hit(&q, rows[6]) {
+                    let mut on = self.library.prefer_music_only;
+                    if toggle_row(
+                        ui,
+                        rows[6],
+                        "Play the official audio track instead of the music video when YouTube Music offers one",
+                        &mut on,
+                    ) {
+                        self.library.prefer_music_only = on;
+                        self.invalidate_streams();
                         self.save();
                     }
                 }

@@ -24,6 +24,7 @@ enum MenuAction {
     AddToQueue,
     OpenAlbum(String),
     OpenArtist(String),
+    SongInfoStats,
     SleepIn(u64),
     SleepAfterSong,
     SleepOff,
@@ -119,9 +120,13 @@ impl YTDugem {
         };
         let popup = ui.make_persistent_id("sheet-more-menu");
         let sleep_page = popup.with("sleep");
+        let custom_sleep_input = popup.with("sleep-custom");
         if button.clicked() {
             egui::Popup::toggle_id(ui.ctx(), popup);
-            ui.data_mut(|d| d.insert_temp(sleep_page, false));
+            ui.data_mut(|d| {
+                d.insert_temp(sleep_page, false);
+                d.remove::<String>(custom_sleep_input);
+            });
         }
         if !egui::Popup::is_id_open(ui.ctx(), popup) {
             return;
@@ -136,13 +141,12 @@ impl YTDugem {
             .map(|(_, i)| i.clone());
         let album = info.as_ref().and_then(|i| i.album_browse_id.clone());
         let artist = info.as_ref().and_then(|i| i.artist_browse_id.clone());
-        let left = self
-            .sleep_until
-            .map(|t| t.saturating_duration_since(Instant::now()));
-        let timer_text = if self.stop_after_track {
-            Some("End of song".to_owned())
-        } else {
-            left.map(sleep_remaining)
+        let timer_text = match self.sleep_timer {
+            SleepTimer::Off => None,
+            SleepTimer::EndOfTrack => Some("End of song".to_owned()),
+            SleepTimer::Countdown { deadline, .. } => Some(sleep_remaining(
+                deadline.saturating_duration_since(Instant::now()),
+            )),
         };
         let on_sleep_page = ui.data(|d| d.get_temp::<bool>(sleep_page)).unwrap_or(false);
 
@@ -170,6 +174,9 @@ impl YTDugem {
                     }
                     if menu_row(ui, Icon::Moon, "End of song", None, true) {
                         action = Some(MenuAction::SleepAfterSong);
+                    }
+                    if let Some(minutes) = sleep_custom_row(ui, custom_sleep_input) {
+                        action = Some(MenuAction::SleepIn(minutes));
                     }
                     if timer_text.is_some() {
                         separator(ui);
@@ -227,6 +234,9 @@ impl YTDugem {
                     action = artist.clone().map(MenuAction::OpenArtist);
                 }
                 separator(ui);
+                if menu_row(ui, Icon::Waveform, "Song info & stats", None, true) {
+                    action = Some(MenuAction::SongInfoStats);
+                }
                 if menu_row(ui, Icon::Moon, "Sleep timer", timer_text.as_deref(), true) {
                     action = Some(MenuAction::SleepMenu);
                 }
@@ -238,7 +248,10 @@ impl YTDugem {
             return;
         };
         if matches!(action, MenuAction::SleepMenu) {
-            ui.data_mut(|d| d.insert_temp(sleep_page, true));
+            ui.data_mut(|d| {
+                d.insert_temp(sleep_page, true);
+                d.remove::<String>(custom_sleep_input);
+            });
             return;
         }
         egui::Popup::close_all(ui.ctx());
@@ -254,19 +267,20 @@ impl YTDugem {
             MenuAction::AddToQueue => self.add_to_queue(track),
             MenuAction::OpenAlbum(id) => self.open_album(id, &track.album),
             MenuAction::OpenArtist(id) => self.open_artist(id),
+            MenuAction::SongInfoStats => self.open_song_details(),
             MenuAction::SleepIn(minutes) => {
-                self.stop_after_track = false;
-                self.sleep_until = Some(Instant::now() + Duration::from_secs(minutes * 60));
+                self.set_sleep_timer(SleepTimer::Countdown {
+                    deadline: Instant::now() + Duration::from_secs(minutes * 60),
+                    fading_from: None,
+                });
                 self.toast_info(format!("Playback will stop in {minutes} minutes"));
             }
             MenuAction::SleepAfterSong => {
-                self.sleep_until = None;
-                self.stop_after_track = true;
+                self.set_sleep_timer(SleepTimer::EndOfTrack);
                 self.toast_info("Playback will stop after this song");
             }
             MenuAction::SleepOff => {
-                self.sleep_until = None;
-                self.stop_after_track = false;
+                self.set_sleep_timer(SleepTimer::Off);
                 self.toast_info("Sleep timer off");
             }
             MenuAction::Share => {
@@ -349,9 +363,119 @@ impl YTDugem {
     }
 }
 
+/// Compact custom sleep duration row ("5–720 min" input + "Set" button; also submits on Enter).
+fn sleep_custom_row(ui: &mut egui::Ui, input_id: egui::Id) -> Option<u64> {
+    let mut custom_text = ui
+        .data(|d| d.get_temp::<String>(input_id))
+        .unwrap_or_default();
+    let parsed = parse_custom_sleep_minutes(&custom_text);
+    let (row_rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), ROW_HEIGHT + 4.0),
+        egui::Sense::hover(),
+    );
+    widgets::paint(
+        ui.painter(),
+        Icon::Moon,
+        Rect::from_center_size(
+            Pos2::new(row_rect.left() + 22.0, row_rect.center().y),
+            Vec2::splat(18.0),
+        ),
+        WHITE,
+    );
+    let input_rect = Rect::from_min_max(
+        Pos2::new(row_rect.left() + 44.0, row_rect.top()),
+        Pos2::new(row_rect.right() - 10.0, row_rect.bottom()),
+    );
+    let mut submitted = false;
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(input_rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = 8.0;
+    let set_width = 52.0;
+    let edit = child.add(
+        egui::TextEdit::singleline(&mut custom_text)
+            .id(input_id.with("edit"))
+            .hint_text("5–720 min")
+            .margin(TEXT_MARGIN)
+            .desired_width((child.available_width() - set_width - 8.0).max(100.0)),
+    );
+    let enter = edit.lost_focus() && child.input(|i| i.key_pressed(egui::Key::Enter));
+    let clicked = child
+        .add_enabled(
+            parsed.is_some(),
+            egui::Button::new("Set").min_size(Vec2::new(set_width, 28.0)),
+        )
+        .clicked();
+    if enter && parsed.is_none() {
+        edit.request_focus();
+    }
+    if enter || clicked {
+        submitted = true;
+    }
+    ui.data_mut(|d| d.insert_temp(input_id, custom_text));
+    submitted.then_some(parsed).flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::{
+        kittest::{NodeT as _, Queryable},
+        Harness,
+    };
+
+    fn test_app() -> YTDugem {
+        let path = std::env::temp_dir()
+            .join("ytdugem-sheet-menu-tests-no-data")
+            .join("library.json");
+        let stats = stats_page::Stats::load(&path);
+        let mut app = YTDugem::with_parts(
+            Library::default(),
+            path,
+            true,
+            String::new(),
+            None,
+            stats,
+            Integrations::new(),
+        );
+        app.current = Some(Track {
+            id: "video01".into(),
+            title: "Kangen".into(),
+            artist: "Dewa 19".into(),
+            album: "Fixture Album".into(),
+            duration: 240.0,
+            source: "https://music.youtube.com/watch?v=video01".into(),
+            ..Default::default()
+        });
+        app
+    }
+
+    fn menu_harness(app: YTDugem) -> Harness<'static, YTDugem> {
+        Harness::builder()
+            .with_size(Vec2::new(900.0, 700.0))
+            .with_pixels_per_point(1.0)
+            .with_context_setup(|ctx| configure_style(ctx, store::Theme::Classic))
+            .build_ui_state(
+                |ui, app: &mut YTDugem| {
+                    let button = ui.button("More");
+                    app.more_menu(ui, &button);
+                },
+                app,
+            )
+    }
+
+    fn custom_input(n: &egui_kittest::kittest::AccessKitNode<'_>) -> bool {
+        n.placeholder() == Some("5–720 min")
+    }
+
+    fn open_sleep_submenu(h: &mut Harness<'_, YTDugem>) {
+        h.get_by_label("More").click();
+        h.run_steps(2);
+        h.get_by_label("Sleep timer").click();
+        h.run_steps(2);
+    }
 
     #[test]
     fn sleep_remaining_rounds_up_to_whole_minutes() {
@@ -360,5 +484,81 @@ mod tests {
         assert_eq!(sleep_remaining(Duration::from_secs(61)), "2 min left");
         assert_eq!(sleep_remaining(Duration::from_secs(15 * 60)), "15 min left");
         assert_eq!(sleep_remaining(Duration::ZERO), "1 min left");
+    }
+
+    #[test]
+    fn custom_sleep_input_keeps_popup_open_and_sets_countdown_on_click() {
+        let mut h = menu_harness(test_app());
+        open_sleep_submenu(&mut h);
+
+        h.get_by(custom_input).click();
+        h.run_steps(2);
+        assert!(
+            egui::Popup::is_any_open(&h.ctx),
+            "clicking inside the custom TextEdit must not close the popup"
+        );
+        assert!(h.get_by_label("Set").accesskit_node().is_disabled());
+
+        h.get_by(custom_input).type_text("4");
+        h.run_steps(2);
+        assert!(h.get_by_label("Set").accesskit_node().is_disabled());
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert!(
+            egui::Popup::is_any_open(&h.ctx),
+            "pressing Enter with out-of-range input must keep the popup open"
+        );
+        assert_eq!(h.state().sleep_timer, SleepTimer::Off);
+
+        h.get_by_role(egui::Role::TextInput).type_text("5");
+        h.run_steps(2);
+        assert!(!h.get_by_label("Set").accesskit_node().is_disabled());
+
+        h.get_by_label("Set").click();
+        h.run_steps(2);
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert!(matches!(
+            h.state().sleep_timer,
+            SleepTimer::Countdown { deadline, fading_from: None }
+                if deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(44 * 60)
+        ));
+    }
+
+    #[test]
+    fn custom_sleep_input_submits_on_enter_and_turn_off_clears_timer() {
+        let mut h = menu_harness(test_app());
+        open_sleep_submenu(&mut h);
+
+        h.get_by(custom_input).click();
+        h.run_steps(2);
+        h.get_by(custom_input).type_text("720");
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert!(matches!(
+            h.state().sleep_timer,
+            SleepTimer::Countdown { deadline, fading_from: None }
+                if deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(719 * 60)
+        ));
+
+        open_sleep_submenu(&mut h);
+        h.get_by_label("Turn off timer").click();
+        h.run_steps(2);
+        assert_eq!(h.state().sleep_timer, SleepTimer::Off);
+    }
+
+    #[test]
+    fn song_info_and_stats_menu_entry_opens_modal() {
+        let mut h = menu_harness(test_app());
+        h.get_by_label("More").click();
+        h.run_steps(2);
+
+        h.get_by_label("Song info & stats").click();
+        h.run_steps(2);
+
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert!(h.state().song_details.open);
     }
 }

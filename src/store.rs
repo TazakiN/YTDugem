@@ -92,6 +92,13 @@ pub struct Library {
     /// contacts a third-party service.
     #[serde(default)]
     pub skip_non_music: bool,
+    /// Prefer higher-bitrate (~256 kbps) authenticated audio when signed in with YouTube Premium.
+    #[serde(default)]
+    pub youtube_premium_audio: bool,
+    /// Play the official audio-only counterpart instead of the music video when YouTube Music
+    /// offers one.
+    #[serde(default)]
+    pub prefer_music_only: bool,
     /// Record plays in `stats.json` for the Stats page (local only). On by default.
     #[serde(default = "record_stats_default")]
     pub record_stats: bool,
@@ -300,6 +307,8 @@ impl Default for Library {
             download_format: download_format_default(),
             theme: Theme::default(),
             skip_non_music: false,
+            youtube_premium_audio: false,
+            prefer_music_only: false,
             record_stats: true,
             recent_searches: vec![],
             download_dir: directories::UserDirs::new()
@@ -985,5 +994,35 @@ mod tests {
         assert!(dir.join("auth/session.json").exists());
         remove_retired_lyric_keys(&dir);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn premium_audio_and_music_only_default_to_false_and_roundtrip() {
+        let legacy: Library = serde_json::from_str(r#"{"volume":70.0}"#).unwrap();
+        assert!(!legacy.youtube_premium_audio);
+        assert!(!legacy.prefer_music_only);
+
+        let dir =
+            std::env::temp_dir().join(format!("ytdugem-premium-music-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.json");
+        std::fs::write(&path, r#"{"volume":55.0}"#).unwrap();
+        let loaded = Library::load(&path).unwrap();
+        assert!(!loaded.youtube_premium_audio);
+        assert!(!loaded.prefer_music_only);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        for (premium, music_only) in [(true, false), (false, true), (true, true)] {
+            let configured = Library {
+                youtube_premium_audio: premium,
+                prefer_music_only: music_only,
+                ..Default::default()
+            };
+            let restored: Library =
+                serde_json::from_slice(&serde_json::to_vec(&configured).unwrap()).unwrap();
+            assert_eq!(restored.youtube_premium_audio, premium);
+            assert_eq!(restored.prefer_music_only, music_only);
+        }
     }
 }

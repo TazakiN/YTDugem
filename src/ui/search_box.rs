@@ -375,7 +375,13 @@ impl YTDugem {
                             }
                         }
                         if let Some(preview) = &preview {
-                            picked = preview_panel(ui, preview, width, !list.is_empty());
+                            picked = preview_panel(
+                                ui,
+                                preview,
+                                width,
+                                !list.is_empty(),
+                                self.stream_options(),
+                            );
                         }
                         if typing {
                             ui.add_space(4.0);
@@ -477,6 +483,7 @@ fn preview_panel(
     preview: &SearchPreview,
     width: f32,
     after_entries: bool,
+    stream_options: crate::player::StreamOptions,
 ) -> Option<PreviewPick> {
     let mut pick = None;
     if after_entries {
@@ -507,7 +514,7 @@ fn preview_panel(
                 TopResult::Song(t) => draw_cover(ui, t, art, None),
             });
         if let TopResult::Song(t) = top {
-            warm_on_hover(ui, &response, t);
+            warm_on_hover(ui, &response, t, stream_options);
         }
         let button = Rect::from_min_size(
             Pos2::new(rect.right() - 100.0, rect.center().y - 20.0),
@@ -536,7 +543,7 @@ fn preview_panel(
                     preview_row(ui, width, PREVIEW_ROW, &t.title, &t.artist, |ui, art| {
                         draw_cover(ui, t, art, None)
                     });
-                warm_on_hover(ui, &response, t);
+                warm_on_hover(ui, &response, t, stream_options);
                 ui.painter().text(
                     Pos2::new(rect.right() - 12.0, rect.center().y),
                     egui::Align2::RIGHT_CENTER,

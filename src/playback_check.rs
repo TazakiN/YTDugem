@@ -36,7 +36,7 @@ fn wait_for(
         if state.errored {
             bail!("Audio decoding or output failed during {label}");
         }
-        if condition(state) && state.pending_commands == 0 {
+        if condition(state.clone()) && state.pending_commands == 0 {
             return Ok(state);
         }
         if state.ended {
