@@ -10,6 +10,14 @@ pub struct Playlist {
     pub id: String,
     pub name: String,
     pub tracks: Vec<Track>,
+    /// Linked YouTube Music playlist id (without the `VL` prefix), when synced with an account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube_id: Option<String>,
+}
+
+pub fn normalize_youtube_playlist_id(id: &str) -> Option<String> {
+    let clean = id.trim().trim_start_matches("VL").trim();
+    (!clean.is_empty()).then(|| clean.to_owned())
 }
 
 fn new_playlist_id(playlists: &[Playlist]) -> String {
@@ -27,13 +35,17 @@ fn new_playlist_id(playlists: &[Playlist]) -> String {
     }
 }
 
-/// Give blank or duplicated playlist ids a fresh, unique value.
+/// Give blank or duplicated playlist ids a fresh, unique value and normalize YouTube links.
 fn assign_playlist_ids(playlists: &mut [Playlist]) {
     for i in 0..playlists.len() {
         let duplicate = playlists[..i].iter().any(|p| p.id == playlists[i].id);
         if playlists[i].id.trim().is_empty() || duplicate {
             playlists[i].id = new_playlist_id(playlists);
         }
+        playlists[i].youtube_id = playlists[i]
+            .youtube_id
+            .as_deref()
+            .and_then(normalize_youtube_playlist_id);
     }
 }
 
@@ -488,6 +500,7 @@ impl Library {
             id,
             name,
             tracks: seed.into_iter().collect(),
+            youtube_id: None,
         });
         Ok(self.playlists.len() - 1)
     }
@@ -542,6 +555,29 @@ impl Library {
         }
         let track = playlist.tracks.remove(from);
         playlist.tracks.insert(to, track);
+        true
+    }
+
+    pub fn playlist_index_by_id(&self, local_id: &str) -> Option<usize> {
+        self.playlists.iter().position(|p| p.id == local_id)
+    }
+
+    pub fn playlist_index_by_youtube_id(&self, youtube_id: &str) -> Option<usize> {
+        let clean = normalize_youtube_playlist_id(youtube_id)?;
+        self.playlists
+            .iter()
+            .position(|p| p.youtube_id.as_deref() == Some(clean.as_str()))
+    }
+
+    pub fn set_playlist_youtube_id(&mut self, local_id: &str, youtube_id: Option<&str>) -> bool {
+        let Some(playlist) = self.playlists.iter_mut().find(|p| p.id == local_id) else {
+            return false;
+        };
+        let normalized = youtube_id.and_then(normalize_youtube_playlist_id);
+        if playlist.youtube_id == normalized {
+            return false;
+        }
+        playlist.youtube_id = normalized;
         true
     }
 }
@@ -1024,5 +1060,27 @@ mod tests {
             assert_eq!(restored.youtube_premium_audio, premium);
             assert_eq!(restored.prefer_music_only, music_only);
         }
+    }
+
+    #[test]
+    fn playlist_youtube_id_normalizes_and_roundtrips() {
+        let mut lib = Library::default();
+        let idx = lib.create_playlist("Roadtrip", None).unwrap();
+        let local_id = lib.playlists[idx].id.clone();
+        assert_eq!(lib.playlists[idx].youtube_id, None);
+
+        assert!(lib.set_playlist_youtube_id(&local_id, Some("VLPL12345")));
+        assert_eq!(lib.playlists[idx].youtube_id.as_deref(), Some("PL12345"));
+        assert_eq!(lib.playlist_index_by_youtube_id("PL12345"), Some(idx));
+        assert_eq!(lib.playlist_index_by_youtube_id("VLPL12345"), Some(idx));
+        assert!(!lib.set_playlist_youtube_id(&local_id, Some("PL12345")));
+
+        let raw = serde_json::to_string(&lib).unwrap();
+        assert!(raw.contains("\"youtube_id\":\"PL12345\""));
+        let restored: Library = serde_json::from_str(&raw).unwrap();
+        assert_eq!(restored.playlists[0].youtube_id.as_deref(), Some("PL12345"));
+
+        assert!(lib.set_playlist_youtube_id(&local_id, None));
+        assert_eq!(lib.playlist_index_by_youtube_id("PL12345"), None);
     }
 }
