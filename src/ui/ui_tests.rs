@@ -1215,6 +1215,29 @@ fn settings_dialog_switches_sections_and_escape_closes_it() {
 }
 
 #[test]
+fn settings_dialog_snapshot() {
+    let mut app = app();
+    app.library.theme = store::Theme::LiquidGlass;
+    app.settings_open = true;
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1120.0, 720.0))
+        .with_pixels_per_point(1.0)
+        .with_context_setup(|ctx| configure_style(ctx, store::Theme::LiquidGlass))
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, app: &mut YTDugem| {
+                let screen = ui.ctx().content_rect();
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+                ui.set_clip_rect(screen);
+                app.draw(&mut ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    snapshot(&mut h, "settings_dialog");
+}
+
+#[test]
 fn settings_search_finds_settings_outside_the_selected_section() {
     use egui_kittest::kittest::Queryable;
     let mut app = app();

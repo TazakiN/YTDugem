@@ -135,6 +135,18 @@ impl SettingsSection {
             .find(|(section, _, _)| *section == self)
             .map_or("Appearance", |(_, label, _)| label)
     }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Appearance => "Theme, privacy preferences, and app info",
+            Self::Playback => "Queue behavior, crossfade, speed, and stream quality",
+            Self::AudioOutput => "Output device routing and exclusive audio mode",
+            Self::Equalizer => "Seven-band EQ, stereo balance, and loudness",
+            Self::Lyrics => "Timed lyrics lookup, translation, and provider order",
+            Self::Downloads => "Audio format and local download destination",
+            Self::Integrations => "Discord Rich Presence and system media controls",
+        }
+    }
 }
 /// The browse request behind an album or playlist page.
 #[derive(Clone, Debug, PartialEq, Hash)]
@@ -6673,42 +6685,45 @@ fn hit(query: &str, title: &str) -> bool {
 }
 
 fn settings_group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.label(
-        RichText::new(title.to_uppercase())
-            .size(11.5)
-            .color(MUTED)
-            .strong(),
-    );
-    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(title.to_uppercase())
+                .size(11.0)
+                .color(Color32::from_rgb(132, 136, 142))
+                .strong(),
+        );
+    });
+    ui.add_space(6.0);
     let (fill, rim, radius) = if glass(ui) {
         (
-            Color32::from_black_alpha(70),
-            widgets::white_alpha(10),
-            16.0,
+            Color32::from_rgb(29, 32, 38),
+            Color32::from_rgb(44, 48, 56),
+            11.0,
         )
     } else {
         (
-            Color32::from_rgb(35, 37, 33),
-            Color32::from_rgb(45, 47, 43),
-            12.0,
+            Color32::from_rgb(29, 31, 28),
+            Color32::from_rgb(44, 47, 42),
+            10.0,
         )
     };
     egui::Frame::new()
         .fill(fill)
         // Clear of the page scrollbar, which sits on the content's right edge.
         .outer_margin(egui::Margin {
-            right: 14,
+            right: 12,
             ..Default::default()
         })
         .stroke(Stroke::new(1.0_f32, rim))
         .corner_radius(radius)
-        .inner_margin(egui::Margin::symmetric(18, 4))
+        .inner_margin(egui::Margin::symmetric(16, 2))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             add(ui);
         });
-    ui.add_space(22.0);
+    ui.add_space(20.0);
 }
 
 /// Title and explanation on the left, `control` right-aligned (added right to left).
@@ -6718,43 +6733,56 @@ fn setting_row(
     subtitle: &str,
     control: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
-    // Rows after the first are divided by a hairline, as in upstream's settings list.
+    // Rows after the first are divided by a subtle hairline inside the group card.
     let first = ui.min_rect().height() < 1.0;
     if !first {
         let x = ui.max_rect().x_range();
         let y = ui.cursor().top();
-        ui.painter()
-            .hline(x, y, Stroke::new(1.0_f32, Color32::from_rgb(46, 48, 44)));
+        let divider = if glass(ui) {
+            Color32::from_rgb(42, 46, 54)
+        } else {
+            Color32::from_rgb(41, 44, 39)
+        };
+        ui.painter().hline(x, y, Stroke::new(1.0_f32, divider));
     }
-    ui.horizontal(|ui| {
-        ui.set_min_height(62.0);
-        let text = (ui.available_width() * 0.5).max(220.0);
-        let label = ui
-            .allocate_ui_with_layout(
-                Vec2::new(text, 62.0),
-                egui::Layout::top_down(Align::Min),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    // Centred by hand against the 62 px row; a wrapped subtitle grows the row.
-                    ui.add_space(if subtitle.is_empty() { 21.0 } else { 12.0 });
-                    let r = ui.add(
-                        egui::Label::new(RichText::new(title).size(15.0).color(WHITE))
-                            .sense(egui::Sense::click()),
-                    );
-                    if !subtitle.is_empty() {
-                        ui.add(
-                            egui::Label::new(RichText::new(subtitle).size(12.5).color(MUTED))
-                                .wrap(),
-                        );
-                    }
-                    r
-                },
-            )
-            .inner;
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), control);
-        label
-    })
-    .inner
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(0, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let text = (ui.available_width() * 0.56).max(220.0);
+                let label = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(text, 0.0),
+                        egui::Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(text);
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            let r = ui.add(
+                                egui::Label::new(RichText::new(title).size(14.5).color(WHITE))
+                                    .sense(egui::Sense::click()),
+                            );
+                            if !subtitle.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(subtitle)
+                                            .size(12.5)
+                                            .color(Color32::from_rgb(156, 158, 154)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            r
+                        },
+                    )
+                    .inner;
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), control);
+                label
+            })
+            .inner
+        })
+        .inner
 }
 
 /// A row with a switch; clicking the title toggles it too. Returns whether it changed.
@@ -6774,7 +6802,10 @@ fn toggle_row(ui: &mut egui::Ui, title: &str, subtitle: &str, on: &mut bool) -> 
 }
 
 fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), egui::Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(38.0, 21.0), egui::Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -6782,22 +6813,32 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Respons
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, label));
     let t = ui.ctx().animate_bool(response.id, *on);
     let track = if *on {
-        Color32::from_gray(236)
+        if response.hovered() {
+            Color32::from_rgb(192, 222, 172)
+        } else {
+            ACCENT
+        }
     } else {
-        widgets::white_alpha(if response.hovered() { 60 } else { 40 })
+        widgets::white_alpha(if response.hovered() { 34 } else { 22 })
     };
-    ui.painter().rect_filled(rect, 11.0, track);
+    let stroke = if *on {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0, widgets::white_alpha(28))
+    };
+    ui.painter()
+        .rect(rect, 10.5, track, stroke, egui::StrokeKind::Inside);
     let knob = egui::pos2(
-        egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t),
+        egui::lerp((rect.left() + 10.5)..=(rect.right() - 10.5), t),
         rect.center().y,
     );
     ui.painter().circle_filled(
         knob,
-        8.0,
+        7.5,
         if *on {
-            Color32::from_rgb(20, 21, 19)
+            Color32::from_rgb(18, 22, 16)
         } else {
-            Color32::from_gray(200)
+            Color32::from_gray(218)
         },
     );
     response
