@@ -798,6 +798,7 @@ fn a_playlist_filter_with_no_match_leaves_nothing_to_play() {
         id: "p".into(),
         name: "Mix".into(),
         tracks: (0..3).map(track).collect(),
+        youtube_id: None,
     }];
     app.page = Page::Playlist(0);
     let mut h = harness(app, 1440.0, 900.0);

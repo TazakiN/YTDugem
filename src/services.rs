@@ -16,6 +16,7 @@ pub mod artist;
 pub mod best_part;
 pub mod history;
 pub mod lyrics;
+pub mod playlist_sync;
 pub mod sponsorblock;
 pub mod translate;
 
@@ -1244,6 +1245,20 @@ pub fn add_to_playlist(playlist_id: &str, video_id: &str) -> Result<Option<Strin
         .find(|d| d["videoId"].as_str() == Some(video_id))
         .and_then(|d| d["setVideoId"].as_str())
         .map(str::to_owned))
+}
+
+/// Add multiple YouTube video ids to a playlist in batches of 50.
+pub fn add_videos_to_playlist(playlist_id: &str, video_ids: &[String]) -> Result<()> {
+    for chunk in video_ids.chunks(50) {
+        let actions: Vec<Value> = chunk
+            .iter()
+            .map(|id| json!({"action": "ACTION_ADD_VIDEO", "addedVideoId": id}))
+            .collect();
+        if !actions.is_empty() {
+            edit_playlist(playlist_id, Value::Array(actions))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn remove_from_playlist(playlist_id: &str, video_id: &str, set_id: &str) -> Result<()> {

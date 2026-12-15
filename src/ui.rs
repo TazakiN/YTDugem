@@ -299,6 +299,15 @@ enum Event {
     LikedSongs(u64, Result<HashSet<String>, String>),
     /// An account-playlist change, made under (account epoch).
     PlaylistEdited(u64, Result<PlaylistEdit, String>),
+    /// A single local playlist sync finished under (account epoch).
+    PlaylistSynced(
+        u64,
+        Result<services::playlist_sync::PlaylistSyncOutcome, String>,
+    ),
+    /// A bulk sync of all local playlists finished under (account epoch).
+    AllPlaylistsSynced(u64, Result<services::playlist_sync::SyncAllOutcome, String>),
+    /// Background propagation of a local edit on a linked playlist to YouTube Music.
+    LinkedPlaylistPropagated(u64, Result<(), String>),
     /// Every track of a playlist, fetched for a bulk action:
     /// (request, `play_request` when asked, action, origin, tracks).
     BulkTracks(u64, u64, PlaylistBulk, String, Result<Vec<Track>, String>),
@@ -548,6 +557,8 @@ pub struct YTDugem {
     delete_download: Option<Track>,
     /// One account-playlist change at a time.
     playlist_busy: bool,
+    /// One local <-> YouTube playlist sync at a time.
+    playlist_syncing: bool,
     /// Set when the open dialog started the running change; its result then closes the dialog or
     /// shows its error.
     playlist_pending: bool,
@@ -923,6 +934,7 @@ impl YTDugem {
             playlist_dialog: None,
             delete_download: None,
             playlist_busy: false,
+            playlist_syncing: false,
             playlist_pending: false,
             playlist_error: String::new(),
             bulk_loading: false,
@@ -1876,6 +1888,7 @@ impl YTDugem {
         self.bulk_loading = false;
         // The previous account's change is dropped when it arrives (see `PlaylistEdited`).
         self.playlist_busy = false;
+        self.playlist_syncing = false;
         if std::mem::take(&mut self.playlist_pending) {
             self.playlist_dialog = None;
             self.playlist_error.clear();
@@ -2398,6 +2411,12 @@ impl YTDugem {
                 if let Some(list) = &mut self.account_playlists {
                     list.retain(|p| p.browse_id.as_deref() != Some(&format!("VL{id}")));
                 }
+                if let Some(i) = self.library.playlist_index_by_youtube_id(&id) {
+                    let local_id = self.library.playlists[i].id.clone();
+                    if self.library.set_playlist_youtube_id(&local_id, None) {
+                        self.save();
+                    }
+                }
             }
             PlaylistEdit::Renamed { id, name } => {
                 self.toast_success(format!("Renamed to “{name}”"));
@@ -2413,9 +2432,19 @@ impl YTDugem {
                         }
                     }
                 }
+                if let Some(i) = self.library.playlist_index_by_youtube_id(&id) {
+                    if self.library.rename_playlist(i, &name).is_ok() {
+                        self.save();
+                    }
+                }
             }
             PlaylistEdit::Added { id, track, set_id } => {
                 self.toast_success(format!("Added “{}”", track.title));
+                if let Some(i) = self.library.playlist_index_by_youtube_id(&id) {
+                    if self.library.add_to_playlist(i, track.clone()) {
+                        self.save();
+                    }
+                }
                 if open.as_deref() == Some(id.as_str()) {
                     if let Some(c) = &mut self.collection {
                         if let Some(set_id) = set_id {
@@ -2427,6 +2456,11 @@ impl YTDugem {
             }
             PlaylistEdit::Removed { id, video_id } => {
                 self.toast_success("Removed from playlist");
+                if let Some(i) = self.library.playlist_index_by_youtube_id(&id) {
+                    if self.library.remove_from_playlist(i, &video_id) {
+                        self.save();
+                    }
+                }
                 if open.as_deref() == Some(id.as_str()) {
                     if let Some(c) = &mut self.collection {
                         if let Some(i) = c.tracks.iter().position(|t| t.id == video_id) {
@@ -2471,6 +2505,169 @@ impl YTDugem {
                     self.collection = Some(*collection);
                 }
             }
+        }
+    }
+    /// Sync one local playlist with YouTube Music off the GUI thread.
+    fn sync_local_playlist(&mut self, index: usize) {
+        if self.account.is_none() {
+            self.toast_info("Sign in to YouTube Music to sync playlists");
+            return;
+        }
+        if self.playlist_syncing {
+            self.toast_info("Playlist sync is already running");
+            return;
+        }
+        let Some(local) = self.library.playlists.get(index).cloned() else {
+            return;
+        };
+        let mut claimed: HashSet<String> = self
+            .library
+            .playlists
+            .iter()
+            .filter(|p| p.id != local.id)
+            .filter_map(|p| {
+                p.youtube_id
+                    .as_deref()
+                    .and_then(store::normalize_youtube_playlist_id)
+            })
+            .collect();
+        let remotes = self.account_playlists.clone();
+        self.playlist_syncing = true;
+        let (epoch, tx) = (self.account_epoch, self.tx.clone());
+        std::thread::spawn(move || {
+            let result = services::playlist_sync::sync_playlist(
+                &local,
+                remotes.as_deref().filter(|r| !r.is_empty()),
+                &mut claimed,
+            )
+            .map_err(err);
+            let _ = tx.send(Event::PlaylistSynced(epoch, result));
+        });
+    }
+    /// Sync all eligible local playlists with YouTube Music off the GUI thread.
+    fn sync_all_local_playlists(&mut self) {
+        if self.account.is_none() {
+            self.toast_info("Sign in to YouTube Music to sync playlists");
+            return;
+        }
+        if self.playlist_syncing {
+            self.toast_info("Playlist sync is already running");
+            return;
+        }
+        let locals = self.library.playlists.clone();
+        if locals.is_empty() {
+            return;
+        }
+        self.playlist_syncing = true;
+        let (epoch, tx) = (self.account_epoch, self.tx.clone());
+        std::thread::spawn(move || {
+            let result = services::playlist_sync::sync_all_playlists(&locals).map_err(err);
+            let _ = tx.send(Event::AllPlaylistsSynced(epoch, result));
+        });
+    }
+    /// Propagate a local edit (add, remove, rename) on a linked playlist to YouTube Music.
+    fn propagate_linked_playlist(&self, job: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
+        if self.account.is_none() {
+            return;
+        }
+        let (epoch, tx) = (self.account_epoch, self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::LinkedPlaylistPropagated(epoch, job().map_err(err)));
+        });
+    }
+    /// Apply a sync outcome to the local library, returning whether anything changed.
+    fn apply_sync_outcome(
+        &mut self,
+        outcome: &services::playlist_sync::PlaylistSyncOutcome,
+    ) -> bool {
+        let mut changed = self
+            .library
+            .set_playlist_youtube_id(&outcome.local_id, Some(&outcome.youtube_id));
+        if let Some(idx) = self.library.playlist_index_by_id(&outcome.local_id) {
+            for track in &outcome.added_tracks {
+                changed |= self.library.add_to_playlist(idx, track.clone());
+            }
+            if let Some(remote_name) = &outcome.remote_name {
+                if self.library.rename_playlist(idx, remote_name).is_ok() {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+    fn playlist_synced(
+        &mut self,
+        result: Result<services::playlist_sync::PlaylistSyncOutcome, String>,
+    ) {
+        self.playlist_syncing = false;
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if e == services::SIGN_IN_EXPIRED {
+                    self.toast_warning(e);
+                } else {
+                    self.toast_error(format!("Playlist sync failed: {e}"));
+                }
+                return;
+            }
+        };
+        if self.apply_sync_outcome(&outcome) {
+            self.save();
+        }
+        self.toast_success(services::playlist_sync::format_outcome(&outcome));
+        self.load_account_playlists();
+    }
+    fn all_playlists_synced(
+        &mut self,
+        result: Result<services::playlist_sync::SyncAllOutcome, String>,
+    ) {
+        self.playlist_syncing = false;
+        let all = match result {
+            Ok(all) => all,
+            Err(e) => {
+                if e == services::SIGN_IN_EXPIRED {
+                    self.toast_warning(e);
+                } else {
+                    self.toast_error(format!("Playlist sync failed: {e}"));
+                }
+                return;
+            }
+        };
+        let mut changed = false;
+        let mut pushed = 0usize;
+        let mut pulled = 0usize;
+        for outcome in &all.synced {
+            changed |= self.apply_sync_outcome(outcome);
+            pushed += outcome.pushed;
+            pulled += outcome.pulled;
+        }
+        if changed {
+            self.save();
+        }
+        if !all.synced.is_empty() {
+            self.load_account_playlists();
+        }
+        if all.synced.is_empty() && all.errors.is_empty() {
+            self.toast_info(if all.skipped_playlists > 0 {
+                "No local playlists with YouTube songs to sync"
+            } else {
+                "No local playlists to sync"
+            });
+            return;
+        }
+        let mut summary = format!(
+            "Synced {} playlist{}",
+            all.synced.len(),
+            if all.synced.len() == 1 { "" } else { "s" }
+        );
+        if pushed > 0 || pulled > 0 {
+            summary.push_str(&format!(" ({pushed} pushed, {pulled} pulled)"));
+        }
+        if !all.errors.is_empty() {
+            summary.push_str(&format!(", {} failed", all.errors.len()));
+            self.toast_warning(summary);
+        } else {
+            self.toast_success(summary);
         }
     }
     /// Account playlist `id`'s entry for `video_id` one step up or down, in the saved playlist.
@@ -2686,7 +2883,22 @@ impl YTDugem {
                 }
             }
             if sheet_menu::menu_row(ui, Icon::Trash, "Remove from playlist", None, true) {
-                changed |= self.library.remove_from_playlist(i, track.key());
+                let linked_yt = self
+                    .library
+                    .playlists
+                    .get(i)
+                    .and_then(|p| p.youtube_id.clone());
+                let removed = self.library.remove_from_playlist(i, track.key());
+                changed |= removed;
+                if removed {
+                    if let Some(yt_id) = linked_yt.filter(|_| is_youtube_track(track)) {
+                        let video_id = track.id.clone();
+                        self.propagate_linked_playlist(move || {
+                            services::playlist_sync::remove_video_by_id(&yt_id, &video_id)
+                                .map(|_| ())
+                        });
+                    }
+                }
                 ui.close();
             }
             if changed {
@@ -3098,10 +3310,21 @@ impl YTDugem {
                 });
             }
             DialogAct::PickLocal(index, track) => {
-                if let Some(name) = self.library.playlists.get(index).map(|p| p.name.clone()) {
+                if let Some((name, linked_yt)) = self
+                    .library
+                    .playlists
+                    .get(index)
+                    .map(|p| (p.name.clone(), p.youtube_id.clone()))
+                {
+                    let yt_video = is_youtube_track(&track).then(|| track.id.clone());
                     if self.library.add_to_playlist(index, track) {
                         self.toast_success(format!("Added to {name}"));
                         self.save();
+                        if let (Some(yt_id), Some(video_id)) = (linked_yt, yt_video) {
+                            self.propagate_linked_playlist(move || {
+                                services::add_to_playlist(&yt_id, &video_id).map(|_| ())
+                            });
+                        }
                     } else {
                         self.toast_info(format!("Already in {name}"));
                     }
@@ -3171,21 +3394,34 @@ impl YTDugem {
                 index,
                 name,
                 current,
-            } => match self.library.rename_playlist(index, &name) {
-                Ok(()) => {
-                    self.save();
-                    self.toast_success(format!("Renamed to “{}”", name.trim()));
-                    None
+            } => {
+                let linked_yt = self
+                    .library
+                    .playlists
+                    .get(index)
+                    .and_then(|p| p.youtube_id.clone());
+                match self.library.rename_playlist(index, &name) {
+                    Ok(()) => {
+                        let clean_name = name.trim().to_owned();
+                        self.save();
+                        self.toast_success(format!("Renamed to “{clean_name}”"));
+                        if let Some(yt_id) = linked_yt {
+                            self.propagate_linked_playlist(move || {
+                                services::rename_playlist(&yt_id, &clean_name)
+                            });
+                        }
+                        None
+                    }
+                    Err(e) => {
+                        self.playlist_error = format!("{e:#}");
+                        Some(PlaylistDialog::RenameLocal {
+                            index,
+                            name,
+                            current,
+                        })
+                    }
                 }
-                Err(e) => {
-                    self.playlist_error = format!("{e:#}");
-                    Some(PlaylistDialog::RenameLocal {
-                        index,
-                        name,
-                        current,
-                    })
-                }
-            },
+            }
             PlaylistDialog::Description { id, text } => {
                 let (i, t) = (id.clone(), text.clone());
                 self.dialog_account_job(move || {
@@ -4187,6 +4423,21 @@ impl YTDugem {
                 // A change made under another account says nothing about this one's playlists.
                 Event::PlaylistEdited(epoch, r) if epoch == self.account_epoch => {
                     self.playlist_edited(r)
+                }
+                Event::PlaylistSynced(epoch, r) if epoch == self.account_epoch => {
+                    self.playlist_synced(r)
+                }
+                Event::AllPlaylistsSynced(epoch, r) if epoch == self.account_epoch => {
+                    self.all_playlists_synced(r)
+                }
+                Event::LinkedPlaylistPropagated(epoch, Err(e)) if epoch == self.account_epoch => {
+                    if e == services::SIGN_IN_EXPIRED {
+                        self.toast_warning(e);
+                    } else {
+                        self.toast_warning(format!(
+                            "Saved locally, but YouTube Music sync failed: {e}"
+                        ));
+                    }
                 }
                 Event::BulkTracks(id, played, action, origin, r) if id == self.bulk_request => {
                     self.bulk_loading = false;
@@ -5639,21 +5890,40 @@ impl YTDugem {
                 ui.add_space(24.0);
                 self.account_playlists_view(ui);
                 ui.add_space(24.0);
-                ui.label(heading("On this computer", 20.0));
+                ui.horizontal(|ui| {
+                    ui.label(heading("On this computer", 20.0));
+                    if self.account.is_some() && !self.library.playlists.is_empty() {
+                        ui.add_space(8.0);
+                        if icon_action(
+                            ui,
+                            !self.playlist_syncing,
+                            Icon::Refresh,
+                            "Sync playlists with YouTube Music",
+                        )
+                        .clicked()
+                        {
+                            self.sync_all_local_playlists();
+                        }
+                        if self.playlist_syncing {
+                            ui.spinner();
+                        }
+                    }
+                });
                 ui.add_space(8.0);
                 self.playlist_import_row(ui);
                 ui.add_space(8.0);
-                let locals: Vec<(String, usize)> = self
+                let locals: Vec<(String, usize, bool)> = self
                     .library
                     .playlists
                     .iter()
-                    .map(|p| (p.name.clone(), p.tracks.len()))
+                    .map(|p| (p.name.clone(), p.tracks.len(), p.youtube_id.is_some()))
                     .collect();
                 if locals.is_empty() {
                     ui.label(RichText::new("No playlists on this computer yet").color(MUTED));
                 }
-                for (i, (name, count)) in locals.iter().enumerate() {
-                    let text = format!("{}  ·  {count} songs", truncate(name, 60));
+                for (i, (name, count, synced)) in locals.iter().enumerate() {
+                    let suffix = if *synced { "  ·  Synced" } else { "" };
+                    let text = format!("{}  ·  {count} songs{suffix}", truncate(name, 60));
                     if ui
                         .add(egui::Button::new(text).frame(false))
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -5714,12 +5984,32 @@ impl YTDugem {
                     return;
                 };
                 ui.label(heading(&p.name, 26.0));
-                ui.label(RichText::new(format!("{} songs", p.tracks.len())).color(MUTED));
+                let subtitle = if p.youtube_id.is_some() {
+                    format!("{} songs  ·  Synced with YouTube Music", p.tracks.len())
+                } else {
+                    format!("{} songs", p.tracks.len())
+                };
+                ui.label(RichText::new(subtitle).color(MUTED));
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     let shown = library_view::as_shown(ui.ctx(), &p.tracks, &p.name);
                     self.bulk_buttons(ui, &p.name, &shown, None);
                     toolbar_divider(ui);
+                    if self.account.is_some() {
+                        let sync_tip = if p.youtube_id.is_some() {
+                            "Sync with YouTube Music"
+                        } else {
+                            "Sync to YouTube Music"
+                        };
+                        if icon_action(ui, !self.playlist_syncing, Icon::Refresh, sync_tip)
+                            .clicked()
+                        {
+                            self.sync_local_playlist(i);
+                        }
+                        if self.playlist_syncing {
+                            ui.spinner();
+                        }
+                    }
                     if icon_action(ui, true, Icon::Edit, "Rename").clicked() {
                         self.open_playlist_dialog(PlaylistDialog::RenameLocal {
                             index: i,
@@ -8658,6 +8948,129 @@ mod stale_result_tests {
         assert!(app.account_playlists.as_ref().is_some_and(Vec::is_empty));
         assert_eq!(app.account_playlists_error, Some("expired".into()));
         assert!(!app.account_playlists_loading);
+    }
+
+    #[test]
+    fn playlist_sync_links_merges_and_propagates_remote_edits() {
+        let mut app = app();
+        let idx = app.library.create_playlist("Roadtrip", None).unwrap();
+        let local_id = app.library.playlists[idx].id.clone();
+        let epoch = app.account_epoch;
+        app.playlist_syncing = true;
+
+        let pulled = Track {
+            id: "aaaaaaaaaaa".into(),
+            title: "Pulled Song".into(),
+            ..Default::default()
+        };
+        deliver(
+            &mut app,
+            Event::PlaylistSynced(
+                epoch,
+                Ok(services::playlist_sync::PlaylistSyncOutcome {
+                    local_id: local_id.clone(),
+                    local_name: "Roadtrip".into(),
+                    youtube_id: "PLSYNC1".into(),
+                    created_remote: false,
+                    linked_existing: true,
+                    pushed: 0,
+                    pulled: 1,
+                    skipped_local: 0,
+                    added_tracks: vec![pulled.clone()],
+                    remote_name: None,
+                }),
+            ),
+        );
+        assert!(!app.playlist_syncing);
+        assert_eq!(
+            app.library.playlists[idx].youtube_id.as_deref(),
+            Some("PLSYNC1")
+        );
+        assert_eq!(app.library.playlists[idx].tracks, vec![pulled.clone()]);
+
+        // Remote add, rename, remove, and delete propagate to the linked local playlist.
+        let added = Track {
+            id: "bbbbbbbbbbb".into(),
+            title: "Added Remotely".into(),
+            ..Default::default()
+        };
+        deliver(
+            &mut app,
+            Event::PlaylistEdited(
+                epoch,
+                Ok(PlaylistEdit::Added {
+                    id: "PLSYNC1".into(),
+                    track: added.clone(),
+                    set_id: Some("SET1".into()),
+                }),
+            ),
+        );
+        assert_eq!(app.library.playlists[idx].tracks.len(), 2);
+
+        deliver(
+            &mut app,
+            Event::PlaylistEdited(
+                epoch,
+                Ok(PlaylistEdit::Renamed {
+                    id: "PLSYNC1".into(),
+                    name: "Roadtrip 2026".into(),
+                }),
+            ),
+        );
+        assert_eq!(app.library.playlists[idx].name, "Roadtrip 2026");
+
+        deliver(
+            &mut app,
+            Event::PlaylistEdited(
+                epoch,
+                Ok(PlaylistEdit::Removed {
+                    id: "PLSYNC1".into(),
+                    video_id: "aaaaaaaaaaa".into(),
+                }),
+            ),
+        );
+        assert_eq!(app.library.playlists[idx].tracks, vec![added]);
+
+        deliver(
+            &mut app,
+            Event::PlaylistEdited(
+                epoch,
+                Ok(PlaylistEdit::Deleted {
+                    id: "PLSYNC1".into(),
+                }),
+            ),
+        );
+        // Local playlist is kept safe, just unlinked.
+        assert_eq!(app.library.playlists.len(), 1);
+        assert_eq!(app.library.playlists[0].youtube_id, None);
+    }
+
+    #[test]
+    fn stale_playlist_sync_from_old_account_epoch_is_ignored() {
+        let mut app = app();
+        let idx = app.library.create_playlist("Mix", None).unwrap();
+        let local_id = app.library.playlists[idx].id.clone();
+        let old_epoch = app.account_epoch;
+        app.account_epoch += 1;
+        deliver(
+            &mut app,
+            Event::PlaylistSynced(
+                old_epoch,
+                Ok(services::playlist_sync::PlaylistSyncOutcome {
+                    local_id,
+                    local_name: "Mix".into(),
+                    youtube_id: "PLOLD".into(),
+                    created_remote: true,
+                    linked_existing: false,
+                    pushed: 0,
+                    pulled: 0,
+                    skipped_local: 0,
+                    added_tracks: vec![],
+                    remote_name: None,
+                }),
+            ),
+        );
+        assert_eq!(app.library.playlists[idx].youtube_id, None);
     }
 
     #[test]
