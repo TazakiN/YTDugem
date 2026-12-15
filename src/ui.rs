@@ -154,11 +154,11 @@ enum Shown {
 }
 
 /// The top bar's tabs, in order.
-const TABS: [(Page, &str); 3] = [
-    (Page::Home, "Home"),
+const TABS: [(Page, Icon, &str); 3] = [
+    (Page::Home, Icon::Home, "Home"),
     // Upstream `selectDestination` closes an open mood: the tab opens Explore's landing page.
-    (Page::Explore(explore::View::Main), "Explore"),
-    (Page::Library, "Library"),
+    (Page::Explore(explore::View::Main), Icon::Explore, "Explore"),
+    (Page::Library, Icon::Library, "Library"),
 ];
 
 /// The tab a page is reached from, lit while it shows; `None` for pages outside the tabs.
@@ -4810,8 +4810,11 @@ impl YTDugem {
                 ui.label(heading("YTDugem", 17.0));
                 ui.add_space(14.0);
                 let current = owning_tab(&self.page);
-                for (page, label) in TABS {
-                    if tab_pill(ui, label, current.as_ref() == Some(&page)).clicked() {
+                for (page, icon, label) in TABS {
+                    if widgets::button(ui, icon, 32.0, current.as_ref() == Some(&page), label)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         self.navigate(page);
                     }
                 }
@@ -6957,25 +6960,6 @@ fn truncate(s: &str, max: usize) -> String {
     } else {
         s.into()
     }
-}
-/// A top bar tab: a rounded label, filled while its page shows.
-fn tab_pill(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let font = FontId::new(14.0, egui::FontFamily::Name("bold".into()));
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-    let size = Vec2::new(galley.size().x + 30.0, 34.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
-    let (fill, ink) = match (selected, response.hovered()) {
-        (true, _) => (Color32::from_gray(232), BG),
-        (false, false) => (widgets::white_alpha(14), WHITE),
-        (false, true) => (widgets::white_alpha(26), WHITE),
-    };
-    ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, ink);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 /// A round icon button whose label is its tooltip; disabled buttons dim instead of vanishing.
 fn icon_action(ui: &mut egui::Ui, enabled: bool, icon: Icon, label: &str) -> egui::Response {

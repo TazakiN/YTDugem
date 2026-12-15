@@ -240,7 +240,7 @@ fn emoji_in_headings() {
 
 #[test]
 fn library_owns_its_sub_pages_and_other_pages_light_no_tab() {
-    for (page, _) in TABS {
+    for (page, _, _) in TABS {
         assert_eq!(owning_tab(&page), Some(page.clone()));
     }
     for page in [
