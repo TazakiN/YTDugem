@@ -831,16 +831,13 @@ impl YTDugem {
     fn main_pane(&mut self, ui: &mut egui::Ui, rect: Rect) {
         const CAPTION: f32 = 26.0;
         const CREDITS: f32 = 60.0;
-        const BADGE: f32 = 26.0;
         const STRIP: f32 = 34.0;
         const SCRUB: f32 = 44.0;
         const TRANSPORT: f32 = 96.0;
         const VOLUME: f32 = 32.0;
         let show_caption = self.current.is_some() && !self.now_origin.is_empty();
-        let show_badge = self.current.is_some();
         let height = if show_caption { CAPTION } else { 0.0 }
             + CREDITS
-            + if show_badge { BADGE } else { 0.0 }
             + 10.0
             + STRIP
             + SCRUB
@@ -866,12 +863,7 @@ impl YTDugem {
             y += CAPTION;
         }
         self.credits(ui, row(y, CREDITS));
-        y += CREDITS;
-        if show_badge {
-            self.quality_badge(ui, row(y, BADGE));
-            y += BADGE;
-        }
-        y += 10.0;
+        y += CREDITS + 10.0;
         self.lyric_strip(ui, row(y, STRIP));
         y += STRIP;
         self.scrubber(ui, row(y, SCRUB));
@@ -949,52 +941,6 @@ impl YTDugem {
                     LikeStatus::Like
                 });
             }
-        }
-    }
-
-    /// Subtle pill showing the measured stream quality; clicking opens Song Info & Stats for Nerds.
-    fn quality_badge(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let Some(label) = self.status.telemetry.quality_badge() else {
-            return;
-        };
-        let font = FontId::new(11.5, egui::FontFamily::Name("bold".into()));
-        let galley = ui
-            .painter()
-            .layout_no_wrap(label.clone(), font.clone(), WHITE);
-        let width = (galley.size().x + 18.0).min(rect.width());
-        let pill = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.center().y - 10.0),
-            Vec2::new(width, 20.0),
-        );
-        let response = ui
-            .interact(
-                pill,
-                ui.scope_id().with("sheet-quality-badge"),
-                egui::Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Song info & stats for nerds");
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-        let hovered = response.hovered();
-        ui.painter().rect(
-            pill,
-            10.0,
-            Color32::from_white_alpha(if hovered { 38 } else { 20 }),
-            Stroke::new(
-                1.0,
-                Color32::from_white_alpha(if hovered { 75 } else { 36 }),
-            ),
-            egui::StrokeKind::Inside,
-        );
-        ui.painter().text(
-            pill.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            font,
-            Color32::from_white_alpha(if hovered { 255 } else { 210 }),
-        );
-        if response.clicked() {
-            self.open_song_details();
         }
     }
 
@@ -1632,7 +1578,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_badge_opens_song_details_modal_and_escape_closes_modal_before_sheet() {
+    fn more_menu_opens_song_details_modal_and_escape_closes_modal_before_sheet() {
         use egui_kittest::{kittest::Queryable, Harness};
 
         let path = std::env::temp_dir()
@@ -1686,7 +1632,8 @@ mod tests {
         // No badge while codec is unreported.
         assert!(h.query_by_label("OPUS 160k").is_none());
 
-        // Populate telemetry -> badge appears and opens the modal on click.
+        // Populate telemetry -> quality badge stays hidden from the player sheet,
+        // and opening the three-dot menu lets the user view Stats for nerds.
         h.state_mut().status.telemetry = crate::player::AudioTelemetry {
             codec: "opus".into(),
             container: "matroska,webm".into(),
@@ -1700,7 +1647,11 @@ mod tests {
             backend: "wasapi".into(),
         };
         h.run_steps(3);
-        h.get_by_label("OPUS 160k").click();
+        assert!(h.query_by_label("OPUS 160k").is_none());
+
+        h.get_by_label("More").click();
+        h.run_steps(2);
+        h.get_by_label("Stats for nerds").click();
         h.run_steps(3);
 
         assert!(h.state().song_details.open);

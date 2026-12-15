@@ -148,6 +148,7 @@ impl YTDugem {
                 deadline.saturating_duration_since(Instant::now()),
             )),
         };
+        let quality_text = self.status.telemetry.quality_badge();
         let on_sleep_page = ui.data(|d| d.get_temp::<bool>(sleep_page)).unwrap_or(false);
 
         let mut action = None;
@@ -234,7 +235,13 @@ impl YTDugem {
                     action = artist.clone().map(MenuAction::OpenArtist);
                 }
                 separator(ui);
-                if menu_row(ui, Icon::Waveform, "Song info & stats", None, true) {
+                if menu_row(
+                    ui,
+                    Icon::Waveform,
+                    "Stats for nerds",
+                    quality_text.as_deref(),
+                    true,
+                ) {
                     action = Some(MenuAction::SongInfoStats);
                 }
                 if menu_row(ui, Icon::Moon, "Sleep timer", timer_text.as_deref(), true) {
@@ -555,7 +562,7 @@ mod tests {
         h.get_by_label("More").click();
         h.run_steps(2);
 
-        h.get_by_label("Song info & stats").click();
+        h.get_by_label("Stats for nerds").click();
         h.run_steps(2);
 
         assert!(!egui::Popup::is_any_open(&h.ctx));
