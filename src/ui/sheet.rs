@@ -702,10 +702,13 @@ impl YTDugem {
         if id.is_empty() {
             return "System default".into();
         }
-        self.audio_devices
-            .iter()
-            .find(|(d, _)| d == id)
-            .map_or_else(|| id.clone(), |(_, name)| name.clone())
+        if let Some((_, name)) = self.audio_devices.iter().find(|(d, _)| d == id) {
+            return name.clone();
+        }
+        if !self.audio_devices_loaded {
+            return "Audio output".into();
+        }
+        "Unavailable device".into()
     }
 
     /// A glyph in the bottom row, a disc behind it while its pane is open (upstream `BottomGlyph`).
@@ -1829,5 +1832,53 @@ mod tests {
         h.state_mut().current.as_mut().unwrap().id = "video02".into();
         h.run_steps(3);
         assert!(h.query_by_label("Best part").is_none());
+    }
+
+    #[test]
+    fn output_name_resolves_saved_device_and_hides_raw_id() {
+        let path = std::env::temp_dir()
+            .join("ytdugem-sheet-output-name-test")
+            .join("library.json");
+        let stats = stats_page::Stats::load(&path);
+        let mut app = YTDugem::with_parts(
+            Library::default(),
+            path,
+            true,
+            String::new(),
+            None,
+            stats,
+            Integrations::new(),
+        );
+        assert_eq!(app.output_name(), "System default");
+
+        let id = "wasapi/{bf1bf108-cd3d-40c3-b8b8-43f6bd566b10}";
+        app.library.audio.output_device = id.into();
+        // Before device enumeration finishes, never expose the raw wasapi/ GUID.
+        assert_eq!(app.output_name(), "Audio output");
+
+        let ctx = egui::Context::default();
+        // A silent startup failure leaves audio_devices_loaded false and shows no toast.
+        app.audio_devices_loading = true;
+        let _ = app
+            .tx
+            .send(Event::AudioDevices(true, Err("mpv unavailable".into())));
+        app.events(&ctx);
+        assert!(!app.audio_devices_loading);
+        assert!(!app.audio_devices_loaded);
+        assert!(app.toast_queue.is_empty());
+
+        // Once loaded, the saved id resolves to its human-readable label.
+        app.audio_devices_loading = true;
+        let _ = app.tx.send(Event::AudioDevices(
+            true,
+            Ok(vec![(id.into(), "Speakers (Realtek(R) Audio)".into())]),
+        ));
+        app.events(&ctx);
+        assert!(app.audio_devices_loaded);
+        assert_eq!(app.output_name(), "Speakers (Realtek(R) Audio)");
+
+        // A saved device absent from the loaded list shows as unavailable, not as a raw id.
+        app.library.audio.output_device = "wasapi/{00000000-0000-0000-0000-000000000000}".into();
+        assert_eq!(app.output_name(), "Unavailable device");
     }
 }

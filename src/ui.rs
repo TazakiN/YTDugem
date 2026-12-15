@@ -326,7 +326,7 @@ enum Event {
     /// The saved session was checked at start-up, under (account epoch); `true` with the error
     /// when YouTube retired it.
     Renewed(u64, Result<(Account, bool), (bool, String)>),
-    AudioDevices(Result<Vec<(String, String)>, String>),
+    AudioDevices(bool, Result<Vec<(String, String)>, String>),
     Artwork(String, Result<(egui::ColorImage, egui::ColorImage), String>),
     Radio(u64, String, Result<Vec<Track>, String>),
     /// Shelves for one Explore page, tagged with the request they answer.
@@ -1922,6 +1922,12 @@ impl YTDugem {
         self.request_lyrics(self.lyrics_override.clone());
     }
     fn load_audio_devices(&mut self) {
+        self.load_audio_devices_with(false);
+    }
+    pub(super) fn preload_audio_devices(&mut self) {
+        self.load_audio_devices_with(true);
+    }
+    fn load_audio_devices_with(&mut self, silent: bool) {
         if self.audio_devices_loading || self.audio_devices_loaded {
             return;
         }
@@ -1929,6 +1935,7 @@ impl YTDugem {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Event::AudioDevices(
+                silent,
                 crate::player::audio_devices().map_err(err),
             ));
         });
@@ -4492,13 +4499,20 @@ impl YTDugem {
                     // Offline or YouTube unreachable: keep the session and check next time.
                     Err((false, _)) => {}
                 },
-                Event::AudioDevices(result) => {
+                Event::AudioDevices(silent, result) => {
                     self.audio_devices_loading = false;
-                    self.audio_devices_loaded = true;
                     match result {
-                        Ok(devices) => self.audio_devices = devices,
-                        Err(error) => self
-                            .toast_error(format!("Could not enumerate mpv audio devices: {error}")),
+                        Ok(devices) => {
+                            self.audio_devices_loaded = true;
+                            self.audio_devices = devices;
+                        }
+                        Err(error) if !silent => {
+                            self.audio_devices_loaded = true;
+                            self.toast_error(format!(
+                                "Could not enumerate mpv audio devices: {error}"
+                            ));
+                        }
+                        Err(_) => {}
                     }
                 }
                 Event::Radio(id, key, r)

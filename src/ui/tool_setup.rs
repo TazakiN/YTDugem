@@ -19,7 +19,9 @@ pub(super) struct ToolSetup {
 
 impl YTDugem {
     pub fn with_tool_setup(mut self, missing: Vec<String>) -> Self {
-        if !missing.is_empty() {
+        if missing.is_empty() {
+            self.preload_audio_devices();
+        } else {
             self.tool_setup.missing = missing;
             self.start_tool_setup();
         }
@@ -53,6 +55,7 @@ impl YTDugem {
                     Ok(()) => {
                         self.tool_setup.missing.clear();
                         crate::player::start_spare();
+                        self.preload_audio_devices();
                     }
                     Err(e) => self.tool_setup.error = Some(e),
                 }
