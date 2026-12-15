@@ -356,6 +356,7 @@ impl YTDugem {
                         egui::Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_max_width(content_w);
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let searching = !self.settings_query.trim().is_empty();
                             let (header_title, header_sub) = if searching {
@@ -1172,63 +1173,207 @@ impl YTDugem {
     }
     fn lyrics_provider_list(&mut self, ui: &mut egui::Ui) {
         let ordered = services::lyrics::ordered(&self.library.lyrics_order);
+        let is_glass = glass(ui);
+        let (list_fill, list_rim, row_divider) = if is_glass {
+            (
+                Color32::from_rgb(22, 24, 29),
+                Color32::from_rgb(42, 46, 54),
+                Color32::from_rgb(35, 38, 46),
+            )
+        } else {
+            (
+                Color32::from_rgb(23, 25, 22),
+                Color32::from_rgb(41, 44, 39),
+                Color32::from_rgb(35, 37, 33),
+            )
+        };
         let mut moved = None;
         egui::Frame::new()
-            .fill(widgets::white_alpha(6))
-            .stroke(Stroke::new(1.0, widgets::white_alpha(12)))
+            .fill(list_fill)
+            .stroke(Stroke::new(1.0, list_rim))
             .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(10, 6))
+            .inner_margin(egui::Margin::symmetric(0, 4))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
                 for (index, provider) in ordered.iter().enumerate() {
+                    if index > 0 {
+                        let r = ui.max_rect();
+                        let y = ui.cursor().top();
+                        ui.painter().hline(
+                            (r.left() + 12.0)..=(r.right() - 12.0),
+                            y,
+                            Stroke::new(1.0, row_divider),
+                        );
+                    }
                     let mut enabled = self
                         .library
                         .lyrics_sources
                         .iter()
                         .any(|id| id == provider.id);
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(30.0);
-                        ui.label(
-                            RichText::new(format!("{}", index + 1))
-                                .size(12.0)
-                                .color(MUTED),
-                        );
-                        if ui.checkbox(&mut enabled, provider.label).changed() {
-                            if enabled {
-                                self.library.lyrics_sources.push(provider.id.into());
-                            } else {
-                                self.library.lyrics_sources.retain(|id| id != provider.id);
-                            }
-                            self.save();
-                            self.lyrics_settings_changed(true);
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(provider.detail).size(12.5).color(MUTED),
-                            )
-                            .truncate(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            let down = index + 1 < ordered.len();
-                            if ui
-                                .add_enabled_ui(down, |u| {
-                                    widgets::button(u, Icon::Collapse, 26.0, false, "Move down")
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                moved = Some((index, index + 1));
-                            }
-                            if ui
-                                .add_enabled_ui(index > 0, |u| {
-                                    widgets::button(u, Icon::Raise, 26.0, false, "Move up")
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                moved = Some((index, index - 1));
-                            }
+                    let mut toggled = false;
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            left: 12,
+                            right: 8,
+                            top: 5,
+                            bottom: 5,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(28.0);
+                                ui.spacing_mut().item_spacing.x = 10.0;
+
+                                // Fixed-width right-aligned rank number so 1..9 and 10+ align.
+                                let (rank_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(20.0, 28.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    Pos2::new(rank_rect.right(), rank_rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    format!("{}", index + 1),
+                                    FontId::proportional(11.5),
+                                    Color32::from_rgb(116, 120, 128),
+                                );
+
+                                // Custom accent checkbox.
+                                let (cb_rect, cb_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::click());
+                                if cb_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                cb_resp.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::Role::CheckBox,
+                                        true,
+                                        enabled,
+                                        provider.label,
+                                    )
+                                });
+                                if cb_resp.clicked() {
+                                    enabled = !enabled;
+                                    toggled = true;
+                                }
+                                if enabled {
+                                    let fill = if cb_resp.hovered() {
+                                        Color32::from_rgb(192, 222, 172)
+                                    } else {
+                                        ACCENT
+                                    };
+                                    ui.painter().rect_filled(cb_rect, 4.0, fill);
+                                    let check = Stroke::new(1.8, Color32::from_rgb(18, 22, 16));
+                                    let p1 = cb_rect.min + Vec2::new(3.8, 8.2);
+                                    let p2 = cb_rect.min + Vec2::new(6.8, 11.2);
+                                    let p3 = cb_rect.min + Vec2::new(12.2, 5.2);
+                                    ui.painter().line_segment([p1, p2], check);
+                                    ui.painter().line_segment([p2, p3], check);
+                                } else {
+                                    ui.painter().rect(
+                                        cb_rect,
+                                        4.0,
+                                        Color32::from_rgb(33, 36, 43),
+                                        Stroke::new(
+                                            1.0,
+                                            if cb_resp.hovered() {
+                                                Color32::from_rgb(104, 110, 122)
+                                            } else {
+                                                Color32::from_rgb(68, 73, 84)
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+
+                                // Fixed-width provider name column (also toggles on click).
+                                let name_color = if enabled {
+                                    WHITE
+                                } else {
+                                    Color32::from_rgb(132, 136, 142)
+                                };
+                                let detail_color = if enabled {
+                                    Color32::from_rgb(148, 152, 158)
+                                } else {
+                                    Color32::from_rgb(98, 102, 108)
+                                };
+                                let name_w = 160.0;
+                                let (name_rect, name_resp) = ui.allocate_exact_size(
+                                    Vec2::new(name_w, 28.0),
+                                    egui::Sense::click(),
+                                );
+                                if name_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if name_resp.clicked() {
+                                    enabled = !enabled;
+                                    toggled = true;
+                                }
+                                ui.painter().text(
+                                    Pos2::new(name_rect.left(), name_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    provider.label,
+                                    FontId::proportional(13.5),
+                                    name_color,
+                                );
+
+                                // Flexible description column, left-aligned, leaving space for reorder buttons.
+                                let desc_w = (ui.available_width() - 68.0).max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(desc_w, 28.0),
+                                    egui::Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(desc_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(provider.detail)
+                                                    .size(12.5)
+                                                    .color(detail_color),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let down = index + 1 < ordered.len();
+                                    if ui
+                                        .add_enabled_ui(down, |u| {
+                                            widgets::button(
+                                                u,
+                                                Icon::Collapse,
+                                                26.0,
+                                                false,
+                                                "Move down",
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        moved = Some((index, index + 1));
+                                    }
+                                    if ui
+                                        .add_enabled_ui(index > 0, |u| {
+                                            widgets::button(u, Icon::Raise, 26.0, false, "Move up")
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        moved = Some((index, index - 1));
+                                    }
+                                });
+                            });
                         });
-                    });
+                    if toggled {
+                        if enabled {
+                            self.library.lyrics_sources.push(provider.id.into());
+                        } else {
+                            self.library.lyrics_sources.retain(|id| id != provider.id);
+                        }
+                        self.save();
+                        self.lyrics_settings_changed(true);
+                    }
                 }
             });
         if let Some((a, b)) = moved {
@@ -1238,6 +1383,6 @@ impl YTDugem {
             self.save();
             self.lyrics_settings_changed(true);
         }
-        ui.add_space(6.0);
+        ui.add_space(12.0);
     }
 }
