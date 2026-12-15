@@ -621,9 +621,13 @@ impl YTDugem {
                 {
                     match i {
                         0 => self.set_shuffle(!self.shuffle),
-                        1 => self.repeat = (self.repeat + 1) % 3,
+                        1 => {
+                            self.repeat = (self.repeat + 1) % 3;
+                            self.maybe_fetch_autoplay();
+                        }
                         _ => {
                             self.library.autoplay = !self.library.autoplay;
+                            self.maybe_fetch_autoplay();
                             self.save();
                         }
                     }

@@ -64,6 +64,9 @@ pub enum Icon {
     SwitchAccount,
     SignOut,
     SignIn,
+    Home,
+    Explore,
+    Library,
 }
 
 /// White at `alpha` opacity, as egui 0.31's `Color32::from_white_alpha` made it: the opacity is
@@ -289,6 +292,9 @@ fn glyph(icon: Icon) -> (&'static str, bool) {
         Icon::SwitchAccount => (regular::USER_SWITCH, false),
         Icon::SignOut => (regular::SIGN_OUT, false),
         Icon::SignIn => (regular::SIGN_IN, false),
+        Icon::Home => (regular::HOUSE, false),
+        Icon::Explore => (regular::COMPASS, false),
+        Icon::Library => (regular::BOOKS, false),
     }
 }
 
@@ -429,7 +435,15 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_fonts(fonts);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            for icon in [Icon::Play, Icon::Search, Icon::Broom, Icon::Description] {
+            for icon in [
+                Icon::Play,
+                Icon::Search,
+                Icon::Broom,
+                Icon::Description,
+                Icon::Home,
+                Icon::Explore,
+                Icon::Library,
+            ] {
                 let (text, fill) = glyph(icon);
                 let galley = ui.painter().layout_no_wrap(
                     text.into(),
