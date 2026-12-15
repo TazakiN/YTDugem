@@ -1332,3 +1332,33 @@ fn missing_tools_block_the_app_until_downloaded() {
     assert!(!h.state().dialog_open());
     assert!(h.query_by_label("Getting the audio tools").is_none());
 }
+
+#[test]
+fn clicking_a_recent_song_plays_it_alone_and_starts_autoplay_radio() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app();
+    let expected_key = app.recents[0].key().to_owned();
+    app.library.autoplay = true;
+    let mut h = harness(app, 1440.0, 900.0);
+    let recents_heading = h.get_by_label("Recents").rect();
+    click_at(
+        &mut h,
+        egui::pos2(
+            recents_heading.left() + 80.0,
+            recents_heading.bottom() + 40.0,
+        ),
+    );
+    h.run_steps(2);
+    assert_eq!(
+        h.state().current.as_ref().map(Track::key),
+        Some(expected_key.as_str())
+    );
+    assert!(
+        h.state().library.queue.is_empty(),
+        "clicking a single Recents row must not queue the rest of Recents"
+    );
+    assert!(
+        h.state().radio_pending,
+        "AutoPlay must fetch relevant radio recommendations for the clicked song"
+    );
+}

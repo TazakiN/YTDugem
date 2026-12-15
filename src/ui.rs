@@ -483,6 +483,8 @@ pub struct YTDugem {
     radio_pending: bool,
     /// A user's Next asked for the radio: play its first song when it arrives, not before.
     radio_play_first: bool,
+    /// Background AutoPlay prefetch: stay quiet if the network call fails.
+    radio_silent: bool,
     discord: Presence,
     palette_open: bool,
     palette_query: String,
@@ -881,6 +883,7 @@ impl YTDugem {
             now_origin: "Home".into(),
             radio_pending: false,
             radio_play_first: false,
+            radio_silent: false,
             discord: Presence::new(),
             palette_open: false,
             palette_query: String::new(),
@@ -1389,6 +1392,7 @@ impl YTDugem {
             self.lyrics_override = None;
             self.radio_pending = false;
             self.radio_play_first = false;
+            self.radio_silent = false;
             if t.thumbnail.starts_with("https://") {
                 let tx = self.tx.clone();
                 let song = t.clone();
@@ -1413,6 +1417,7 @@ impl YTDugem {
             }
         }
         self.request_segments(&t);
+        self.maybe_fetch_autoplay();
         self.discord.clear();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -1793,12 +1798,27 @@ impl YTDugem {
         }
         self.next(false);
     }
+    /// Tops up an empty queue with YouTube Music radio recommendations when AutoPlay is on
+    /// (upstream `DesktopApp`: `loadAutoplaySongs` runs on track change, not only after the song
+    /// ends).
+    fn maybe_fetch_autoplay(&mut self) {
+        if self.library.queue.is_empty() && self.repeat != 1 && self.autoplay_can_continue() {
+            self.fetch_radio_inner(true);
+        }
+    }
     fn fetch_radio(&mut self) {
+        self.fetch_radio_inner(false);
+    }
+    fn fetch_radio_inner(&mut self, silent: bool) {
+        if !silent {
+            self.radio_silent = false;
+        }
         if self.radio_pending {
             return;
         }
         if let Some(t) = self.current.clone() {
             self.radio_pending = true;
+            self.radio_silent = silent;
             self.radio_request += 1;
             let request = self.radio_request;
             let tx = self.tx.clone();
@@ -4486,9 +4506,13 @@ impl YTDugem {
                         && self.current.as_ref().is_some_and(|t| t.key() == key) =>
                 {
                     self.radio_pending = false;
+                    let silent = std::mem::take(&mut self.radio_silent);
                     match r {
                         Ok(mut ts) => {
-                            ts.retain(|t| t.key() != key);
+                            ts.retain(|t| {
+                                t.key() != key
+                                    && !self.library.queue.iter().any(|q| q.key() == t.key())
+                            });
                             self.library.queue.extend(ts);
                             let play_first = std::mem::take(&mut self.radio_play_first);
                             if (self.status.ended || play_first) && !self.library.queue.is_empty() {
@@ -4498,7 +4522,9 @@ impl YTDugem {
                         }
                         Err(e) => {
                             self.radio_play_first = false;
-                            self.toast_error(e);
+                            if !silent {
+                                self.toast_error(e);
+                            }
                         }
                     }
                 }
@@ -5370,7 +5396,10 @@ impl YTDugem {
                         let i = row * columns + j;
                         ui.push_id(("recent", i), |ui| {
                             if self.song_row(ui, t, None, width) {
-                                self.start_tracks(recent.clone(), i, "Recents");
+                                // Upstream `openShelfItem`: play only the picked song so AutoPlay
+                                // fills the queue with recommendations for it, not the rest of
+                                // Recents.
+                                self.start_tracks(vec![t.clone()], 0, "Recents");
                             }
                         });
                     }
@@ -8394,6 +8423,97 @@ mod stale_result_tests {
         app.radio_play_first = true;
         deliver(&mut app, Event::Radio(1, key, Err("x".into())));
         assert!(!app.radio_play_first);
+    }
+
+    #[test]
+    fn single_youtube_track_prefetches_autoplay_and_deduplicates_queue() {
+        let mut app = app();
+        app.library.autoplay = true;
+        let seed = youtube_track();
+        let rec1 = Track {
+            id: "rec00000001".into(),
+            title: "Recommended 1".into(),
+            source: "https://music.youtube.com/watch?v=rec00000001".into(),
+            ..Default::default()
+        };
+        let rec2 = Track {
+            id: "rec00000002".into(),
+            title: "Recommended 2".into(),
+            source: "https://music.youtube.com/watch?v=rec00000002".into(),
+            ..Default::default()
+        };
+
+        app.start_tracks(vec![seed.clone()], 0, "Recents");
+        assert!(app.library.queue.is_empty());
+        assert!(app.radio_pending, "empty queue prefetches AutoPlay radio");
+        assert!(app.radio_silent);
+
+        // A manually queued track that also appears in radio recommendations is not duplicated.
+        app.library.queue.push(rec1.clone());
+        let req = app.radio_request;
+        deliver(
+            &mut app,
+            Event::Radio(
+                req,
+                seed.key().into(),
+                Ok(vec![seed.clone(), rec1.clone(), rec2.clone()]),
+            ),
+        );
+        assert!(!app.radio_pending);
+        assert_eq!(app.current.as_ref().map(Track::key), Some(seed.key()));
+        let keys: Vec<&str> = app.library.queue.iter().map(Track::key).collect();
+        assert_eq!(keys, vec![rec1.key(), rec2.key()]);
+    }
+
+    #[test]
+    fn autoplay_prefetch_respects_toggle_repeat_all_and_existing_queue() {
+        let mut app = app();
+        let seed = youtube_track();
+
+        // AutoPlay off: no prefetch.
+        app.library.autoplay = false;
+        app.start_tracks(vec![seed.clone()], 0, "Recents");
+        assert!(!app.radio_pending);
+
+        // Repeat All on: no prefetch.
+        app.library.autoplay = true;
+        app.repeat = 1;
+        app.maybe_fetch_autoplay();
+        assert!(!app.radio_pending);
+
+        // Non-empty queue: no prefetch.
+        app.repeat = 0;
+        app.library.queue.push(Track {
+            id: "queued00001".into(),
+            source: "https://music.youtube.com/watch?v=queued00001".into(),
+            ..Default::default()
+        });
+        app.maybe_fetch_autoplay();
+        assert!(!app.radio_pending);
+
+        // Emptying queue and toggling AutoPlay on fetches silently; a silent error does not toast.
+        app.library.queue.clear();
+        app.maybe_fetch_autoplay();
+        assert!(app.radio_pending);
+        let req = app.radio_request;
+        deliver(
+            &mut app,
+            Event::Radio(req, seed.key().into(), Err("offline".into())),
+        );
+        assert!(
+            toasts(&app).is_empty(),
+            "background prefetch errors stay quiet"
+        );
+
+        // An explicit Next error still toasts.
+        app.skip_next();
+        assert!(app.radio_pending && !app.radio_silent);
+        let req = app.radio_request;
+        deliver(
+            &mut app,
+            Event::Radio(req, seed.key().into(), Err("offline".into())),
+        );
+        assert_eq!(toasts(&app), ["offline"]);
     }
 
     #[test]

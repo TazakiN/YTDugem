@@ -402,6 +402,7 @@ impl YTDugem {
                         &mut on,
                     ) {
                         self.library.autoplay = on;
+                        self.maybe_fetch_autoplay();
                         self.save();
                     }
                 }
