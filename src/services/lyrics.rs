@@ -278,30 +278,19 @@ fn embedded(track: &Track) -> Option<Vec<LyricLine>> {
             return Some(lines);
         }
     }
-    let output = super::run(
-        std::process::Command::new("ffprobe")
-            .args([
-                "-v",
-                "quiet",
-                "-show_entries",
-                "format_tags=lyrics,bitchord_lyrics",
-                "-of",
-                "json",
-            ])
-            .arg(path),
-        Duration::from_secs(5),
-    )
-    .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let root: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let tags = &root["format"]["tags"];
-    let text = tags["BITCHORD_LYRICS"]
-        .as_str()
-        .or_else(|| tags["bitchord_lyrics"].as_str())
-        .or_else(|| tags["LYRICS"].as_str())
-        .or_else(|| tags["lyrics"].as_str())?;
+    use lofty::prelude::{ItemKey, TaggedFileExt};
+    let tagged = lofty::read_from_path(path).ok()?;
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
+    let custom = |name: &str| {
+        tag.items().find_map(|item| {
+            matches!(item.key(), ItemKey::Unknown(k) if k.eq_ignore_ascii_case(name))
+                .then(|| item.value().text())
+                .flatten()
+        })
+    };
+    let text = custom("bitchord_lyrics")
+        .or_else(|| tag.get_string(&ItemKey::Lyrics))
+        .or_else(|| custom("lyrics"))?;
     let lines = parse_provider(text)?;
     usable(&lines).then_some(lines)
 }

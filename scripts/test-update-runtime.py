@@ -61,11 +61,6 @@ class PickUpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "expected one asset"):
             update.pick_update(MPV, latest)
 
-    def test_ffmpeg_pattern_skips_zip_and_full_builds(self):
-        entry = {"repo": "GyanD/codexffmpeg", "tag": "9.0.2", "asset": "ffmpeg-9.0.2-essentials_build.7z", "asset_pattern": r"ffmpeg-[0-9.]+-essentials_build\.7z"}
-        latest = release("9.1", "ffmpeg-9.1-essentials_build.zip", "ffmpeg-9.1-essentials_build.7z", "ffmpeg-9.1-full_build.7z")
-        self.assertEqual(update.pick_update(entry, latest)["asset"], "ffmpeg-9.1-essentials_build.7z")
-
 
 if __name__ == "__main__":
     unittest.main()

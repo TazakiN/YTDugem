@@ -66,7 +66,7 @@ try {
         if ($result.sample_rate -le 0 -or $result.position_after_resume -le 0) { throw 'No decoded audio advanced' }
         Write-Output ('PASS '+$name+': backend='+$result.audio_backend+'; sample_rate='+$result.sample_rate+'; checks='+($result.checks -join ','))
     }
-    foreach ($tool in @('mpv','yt-dlp','ffmpeg','ffprobe','deno')) {
+    foreach ($tool in @('mpv','yt-dlp','deno')) {
         if (!(Test-Path (Join-Path $work ('YTDugem\tools\'+$tool+'.exe')))) { throw ('The tools download left out '+$tool) }
     }
     $how = if ($bundled) { 'with its bundled tools' } else { 'after downloading its tools' }

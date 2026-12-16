@@ -2,8 +2,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
-for tool in cargo mpv yt-dlp ffmpeg ffprobe; do
-    command -v "$tool" >/dev/null || { echo "Missing $tool. Install Rust, mpv, yt-dlp and FFmpeg first." >&2; exit 1; }
+for tool in cargo mpv yt-dlp; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool. Install Rust, mpv and yt-dlp first." >&2; exit 1; }
 done
 cargo build --release --locked
 prefix="${PREFIX:-$HOME/.local}"

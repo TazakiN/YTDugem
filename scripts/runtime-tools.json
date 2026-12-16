@@ -6,13 +6,6 @@
     "asset_pattern": "mpv-x86_64-\\d{8}-git-[0-9a-f]+\\.7z",
     "sha256": "f91b579ecbbf620c7dcd4de100e5a79589fb5ea224e9d2e95c78c792d5eea63a"
   },
-  "ffmpeg": {
-    "repo": "GyanD/codexffmpeg",
-    "tag": "9.1",
-    "asset": "ffmpeg-9.1-essentials_build.7z",
-    "asset_pattern": "ffmpeg-[0-9.]+-essentials_build\\.7z",
-    "sha256": "835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c"
-  },
   "yt-dlp": {
     "repo": "yt-dlp/yt-dlp",
     "tag": "2026.12.12",

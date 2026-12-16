@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the portable Windows ZIPs: the app alone, and the full one with its tools.
 
-The app downloads its tools (mpv, FFmpeg, yt-dlp, Deno) from their own releases on
+The app downloads its tools (mpv, yt-dlp, Deno) from their own releases on
 first start (src/tools.rs). This script fetches the same pinned, checksum-verified
 tools into dist/tools, for the full ZIP (offline use), a build run from target/ and
 the smoke tests.
@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "target/windows-runtime"
 DIST = ROOT / "dist"
 TOOLS = DIST / "tools"
-EXECUTABLES = ("mpv.exe", "yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "deno.exe")
+EXECUTABLES = ("mpv.exe", "yt-dlp.exe", "deno.exe")
 TOOLS_TABLE = Path(__file__).with_name("runtime-tools.json")
 PACKAGE = "YTDugem-windows-x86_64"
 FULL = f"{PACKAGE}-full.zip"
@@ -39,12 +39,9 @@ def asset_url(entry):
 def source_lines(tools):
     mpv = tools["mpv"]
     mpv_commit = re.search(r"-git-([0-9a-f]+)\.", mpv["asset"]).group(1)
-    ffmpeg = tools["ffmpeg"]["tag"]
     return (
-        f"mpv/FFmpeg build recipes and upstream source: https://github.com/{mpv['repo']}/tree/{mpv['tag']}\n"
+        f"mpv build recipes and upstream source: https://github.com/{mpv['repo']}/tree/{mpv['tag']}\n"
         f"mpv source: https://github.com/mpv-player/mpv/tree/{mpv_commit}\n"
-        f"FFmpeg source: https://github.com/FFmpeg/FFmpeg/tree/n{ffmpeg}\n"
-        f"FFmpeg Windows build: https://github.com/{tools['ffmpeg']['repo']}/releases/tag/{ffmpeg}\n"
         f"yt-dlp source/license: https://github.com/{tools['yt-dlp']['repo']}/tree/{tools['yt-dlp']['tag']}\n"
         f"Deno source/license: https://github.com/{tools['deno']['repo']}/tree/{tools['deno']['tag']}\n"
     )
@@ -189,7 +186,7 @@ def main():
     shutil.copy2(ROOT / "NOTICE", DIST / "NOTICE")
     (DIST / "START-HERE.txt").write_text(
         "Extract the ZIP, then double-click YTDugem.exe. No PATH changes or admin installation needed.\n"
-        "YTDugem plays and saves music with mpv, FFmpeg, yt-dlp and Deno, kept in the tools folder\n"
+        "YTDugem plays and saves music with mpv, yt-dlp and Deno, kept in the tools folder\n"
         "beside it. The full ZIP already holds them (their licenses are in third-party/). Otherwise\n"
         "YTDugem downloads them on first start from each project's GitHub release, so it needs\n"
         "internet access once. Keep the tools folder beside YTDugem.exe.\n"
