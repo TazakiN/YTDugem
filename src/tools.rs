@@ -1,4 +1,4 @@
-//! The audio and download tools: mpv, FFmpeg (with ffprobe), yt-dlp and Deno. Releases do not
+//! The audio and download tools: mpv, yt-dlp and Deno. Releases do not
 //! carry them. On Windows the app downloads each one from its own project's GitHub release, at
 //! the version pinned in `scripts/runtime-tools.json` and checked against its SHA-256, into the
 //! `tools` folder (`crate::runtime::tools_dir`). A later release that pins another version
@@ -16,9 +16,8 @@ use std::{
 const PINS: &str = include_str!("../scripts/runtime-tools.json");
 /// What each tool must provide. A file of a tool's archive is kept when it is one of these or
 /// a DLL, as `scripts/package-windows.py` does.
-const EXECUTABLES: [(&str, &[&str]); 4] = [
+const EXECUTABLES: [(&str, &[&str]); 3] = [
     ("mpv", &["mpv.exe"]),
-    ("ffmpeg", &["ffmpeg.exe", "ffprobe.exe"]),
     ("yt-dlp", &["yt-dlp.exe"]),
     ("deno", &["deno.exe"]),
 ];
@@ -274,14 +273,14 @@ mod tests {
             .collect();
         fs::write(root.join(INSTALLED), serde_json::to_vec(&record).unwrap()).unwrap();
         assert!(missing_in(&tools).is_empty());
-        fs::remove_file(tools.join("ffprobe.exe")).unwrap();
-        assert_eq!(missing_in(&tools), ["ffmpeg"]);
+        fs::remove_file(tools.join("deno.exe")).unwrap();
+        assert_eq!(missing_in(&tools), ["deno"]);
         let mut stale = record;
-        stale.get_mut("ffmpeg").unwrap().sha256 = "0".repeat(64);
+        stale.get_mut("deno").unwrap().sha256 = "0".repeat(64);
         stale.get_mut("mpv").unwrap().sha256 = "0".repeat(64);
-        fs::write(tools.join("ffprobe.exe"), "x").unwrap();
+        fs::write(tools.join("deno.exe"), "x").unwrap();
         fs::write(root.join(INSTALLED), serde_json::to_vec(&stale).unwrap()).unwrap();
-        assert_eq!(missing_in(&tools), ["ffmpeg", "mpv"]);
+        assert_eq!(missing_in(&tools), ["deno", "mpv"]);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -2080,7 +2080,7 @@ pub(crate) fn run_streaming(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Starting audio tool; install yt-dlp and FFmpeg")?;
+        .context("Starting audio tool; install yt-dlp")?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     // Drain both pipes while waiting: a full pipe must not deadlock a download.
@@ -2178,43 +2178,26 @@ pub fn import_local(path: &Path) -> Result<Vec<Track>> {
             .and_then(|s| s.to_str())
             .unwrap_or("Unknown title")
             .to_owned();
-        let mut command = Command::new("ffprobe");
-        command
-            .args([
-                "-v",
-                "quiet",
-                "-select_streams",
-                "a:0",
-                "-show_entries",
-                // Ogg/Opus keep their tags on the audio stream rather than the container.
-                "format=duration:format_tags=title,artist,album:stream_tags=title,artist,album",
-                "-of",
-                "json",
-            ])
-            .arg(&p);
-        let meta = run(&mut command, Duration::from_secs(5))
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-            .unwrap_or(Value::Null);
-        let tag = |key: &str| {
-            [&meta["format"]["tags"], &meta["streams"][0]["tags"]]
-                .into_iter()
-                .flat_map(|tags| [&tags[key], &tags[key.to_uppercase()]])
-                .filter_map(Value::as_str)
-                .find(|v| !v.trim().is_empty())
-                .unwrap_or("")
-                .to_owned()
+        use lofty::prelude::{Accessor, AudioFile, TaggedFileExt};
+        let tagged = lofty::read_from_path(&p).ok();
+        let tag = tagged
+            .as_ref()
+            .and_then(|f| f.primary_tag().or_else(|| f.first_tag()));
+        let read_tag = |value: Option<std::borrow::Cow<'_, str>>| {
+            value
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_default()
         };
-        let title = tag("title");
+        let title = read_tag(tag.and_then(|t| t.title()));
         tracks.push(Track {
             id: p.to_string_lossy().into_owned(),
             title: if title.is_empty() { fallback } else { title },
-            artist: tag("artist"),
-            album: tag("album"),
-            duration: meta["format"]["duration"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
+            artist: read_tag(tag.and_then(|t| t.artist())),
+            album: read_tag(tag.and_then(|t| t.album())),
+            duration: tagged
+                .as_ref()
+                .map(|f| f.properties().duration().as_secs_f64())
                 .unwrap_or(0.0),
             thumbnail: String::new(),
             source: p.to_string_lossy().into_owned(),
@@ -2227,10 +2210,9 @@ pub fn import_local(path: &Path) -> Result<Vec<Track>> {
 /// Download formats offered in Settings: (id, label). `best` keeps YouTube's own audio
 /// (usually Opus) without re-encoding, which is what upstream's quality-first default amounts to
 /// with a YouTube source.
-pub const DOWNLOAD_FORMATS: [(&str, &str); 3] = [
+pub const DOWNLOAD_FORMATS: [(&str, &str); 2] = [
     ("best", "Original (best quality, no re-encode)"),
-    ("mp3", "MP3 (320 kbps, re-encoded)"),
-    ("m4a", "M4A / AAC (re-encoded)"),
+    ("m4a", "M4A / AAC (no re-encode)"),
 ];
 
 #[cfg(test)]
@@ -2238,7 +2220,7 @@ pub fn download(track: &Track, directory: &Path) -> Result<PathBuf> {
     download_with(
         track,
         directory,
-        "mp3",
+        "best",
         &std::sync::atomic::AtomicBool::new(false),
         &mut |_| {},
     )
@@ -2308,38 +2290,31 @@ fn download_attempt(
     if let Some(ref file) = cookies {
         command.arg("--cookies").arg(file.path());
     }
-    command.args([
-        "--no-warnings",
-        // `--print` implies `--quiet`, which hides progress; `--progress` brings it back (on stderr).
-        "--progress",
-        "--newline",
-        "--progress-template",
-        "download:YTDUGEM-PROGRESS %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s",
-        "--no-playlist",
-        "--no-overwrites",
-        "--restrict-filenames",
-        "--socket-timeout",
-        "20",
-        "--retries",
-        "2",
-        "-f",
-        "bestaudio/best",
-        "-x",
-        "--audio-format",
-        format,
-    ]);
-    if format == "mp3" {
-        command.args(["--audio-quality", "0"]);
-    }
+    let selector = match format {
+        "m4a" => "bestaudio[ext=m4a]/bestaudio/best",
+        _ => "bestaudio/best",
+    };
     command
-        // Every format here (opus, m4a, mp3) holds cover art; JPEG is what players read best.
         .args([
-            "--embed-metadata",
-            "--embed-thumbnail",
-            "--convert-thumbnails",
-            "jpg",
+            "--no-warnings",
+            // `--print` implies `--quiet`, which hides progress; `--progress` brings it back (on stderr).
+            "--progress",
+            "--newline",
+            "--progress-template",
+            "download:YTDUGEM-PROGRESS %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s",
+            "--no-playlist",
+            "--no-overwrites",
+            "--restrict-filenames",
+            "--socket-timeout",
+            "20",
+            "--retries",
+            "2",
+            "-f",
+            selector,
+            "--print",
+            "after_move:filepath",
+            "-o",
         ])
-        .args(["--print", "after_move:filepath", "-o"])
         .arg(directory.join("%(title).150B [%(id)s].%(ext)s"))
         .arg("--")
         .arg(&track.source);
@@ -2556,7 +2531,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires yt-dlp, FFmpeg and internet access to YouTube"]
+    #[ignore = "requires yt-dlp and internet access to YouTube"]
     fn downloads_with_progress_and_cancels() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = std::env::temp_dir().join(format!("ytdugem-dl-{}", std::process::id()));
@@ -2565,7 +2540,7 @@ mod tests {
             source: "https://music.youtube.com/watch?v=jNQXAC9IVRw".into(),
             ..Default::default()
         };
-        for format in ["best", "m4a", "mp3"] {
+        for format in ["best", "m4a"] {
             let mut seen = vec![];
             let started = Instant::now();
             let path = download_with(&track, &dir, format, &AtomicBool::new(false), &mut |f| {
@@ -2582,29 +2557,6 @@ mod tests {
             assert!(path.is_file() && fs::metadata(&path).unwrap().len() > 10_000);
             assert_eq!(seen.last(), Some(&1.0));
             assert!(seen.windows(2).all(|w| w[0] <= w[1] || w[1] == 0.0));
-            // Cover art is an attached picture stream; the title comes from --embed-metadata.
-            let probe = Command::new("ffprobe")
-                .args([
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "stream=codec_type:stream_disposition=attached_pic:stream_tags=title,artist:format_tags=title,artist",
-                    "-of",
-                    "default=nw=1",
-                ])
-                .arg(&path)
-                .output()
-                .unwrap();
-            let probe = String::from_utf8_lossy(&probe.stdout);
-            println!("{format}: {probe}");
-            assert!(
-                probe.contains("attached_pic=1"),
-                "{format}: no embedded cover"
-            );
-            assert!(
-                probe.to_lowercase().contains("tag:title="),
-                "{format}: no title tag"
-            );
             fs::remove_file(&path).unwrap();
         }
 
@@ -2615,7 +2567,7 @@ mod tests {
             source: "https://music.youtube.com/watch?v=dQw4w9WgXcQ".into(),
             ..Default::default()
         };
-        let result = download_with(&other, &dir, "mp3", &cancel, &mut |_| {
+        let result = download_with(&other, &dir, "m4a", &cancel, &mut |_| {
             cancel.store(true, Ordering::SeqCst)
         });
         println!(
@@ -3256,36 +3208,43 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires FFmpeg and ffprobe"]
-    fn imports_opus_stream_tags() {
-        let dir = std::env::temp_dir().join(format!("bitchord-opus-{}", std::process::id()));
+    fn imports_local_tags_and_duration() {
+        use lofty::config::WriteOptions;
+        use lofty::prelude::{Accessor, TagExt};
+        use lofty::tag::{Tag, TagType};
+        let dir = std::env::temp_dir().join(format!("bitchord-wav-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("file_name [id].opus");
-        let status = Command::new("ffmpeg")
-            .args([
-                "-v",
-                "quiet",
-                "-f",
-                "lavfi",
-                "-i",
-                "anullsrc=d=1",
-                "-c:a",
-                "libopus",
-            ])
-            .args([
-                "-metadata",
-                "title=Real Title",
-                "-metadata",
-                "artist=Real Artist",
-            ])
-            .arg(&file)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        let file = dir.join("file_name [id].wav");
+        // Minimal 1-second 8 kHz 16-bit mono PCM WAV.
+        let data_len: u32 = 16_000;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&8_000u32.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(44 + data_len as usize, 0);
+        fs::write(&file, &wav).unwrap();
+
+        let mut tag = Tag::new(TagType::RiffInfo);
+        tag.set_title("Real Title".into());
+        tag.set_artist("Real Artist".into());
+        tag.set_album("Real Album".into());
+        tag.save_to_path(&file, WriteOptions::default()).unwrap();
+
         let tracks = import_local(&file).unwrap();
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(tracks[0].title, "Real Title");
         assert_eq!(tracks[0].artist, "Real Artist");
+        assert_eq!(tracks[0].album, "Real Album");
+        assert!((tracks[0].duration - 1.0).abs() < 0.05);
         assert!(!tracks[0].source.starts_with(r"\\?\"));
     }
 

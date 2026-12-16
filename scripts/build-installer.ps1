@@ -73,7 +73,7 @@ if ($Test) {
         if ($check.ExitCode -or -not (Test-Path $report) -or -not (Get-Content $report -Raw | ConvertFrom-Json).ok) {
             throw "Installed playback check failed with $($check.ExitCode): $(Get-Content $stderr -Raw)"
         }
-        foreach ($file in 'tools\mpv.exe', 'tools\yt-dlp.exe', 'tools\ffmpeg.exe', 'tools\deno.exe', 'runtime-sources.json') {
+        foreach ($file in 'tools\mpv.exe', 'tools\yt-dlp.exe', 'tools\deno.exe', 'runtime-sources.json') {
             if (-not (Test-Path (Join-Path $dir $file))) { throw "The tools download left out $file" }
         }
         Write-Host 'Installed copy downloads its tools and plays audio (null output).'
