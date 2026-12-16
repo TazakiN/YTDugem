@@ -5,7 +5,6 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "YTDugem music player, a native Rust desktop rewrite of BitChord"
 repository = "https://github.com/TazakiN/YTDugem"
-homepage = "https://github.com/TazakiN/YTDugem"
 readme = "README.md"
 keywords = ["music-player", "youtube-music", "egui", "lyrics", "desktop"]
 categories = ["multimedia::audio", "gui"]
