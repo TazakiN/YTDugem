@@ -2110,7 +2110,11 @@ pub(crate) fn run_streaming(
             let _ = child.wait();
             bail!("Audio tool timed out after {} seconds", timeout.as_secs());
         }
-        thread::sleep(Duration::from_millis(25));
+        match lines.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => on_line(&line),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+        }
     };
     let stdout = out
         .join()

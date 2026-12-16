@@ -5205,8 +5205,9 @@ impl YTDugem {
         }
         let t = ui.input(|i| i.time) as f32;
         let playing = !self.status.paused && !self.status.ended;
-        if playing {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        let focused = ui.input(|i| i.focused);
+        if playing && focused {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
         let bar = r.width() / 5.0;
         for i in 0..3 {
@@ -6665,7 +6666,20 @@ impl eframe::App for YTDugem {
         self.library_save_step();
         self.audio_filter_step();
         forget_idle_images(ctx, self.glass.as_ref().and_then(|g| g.twin()));
-        ctx.request_repaint_after(Duration::from_millis(100));
+        let playing = !self.status.paused && !self.status.ended;
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let next_tick = if self.loading {
+            Duration::from_millis(100)
+        } else if playing {
+            if minimized {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_millis(200)
+            }
+        } else {
+            Duration::from_secs(2)
+        };
+        ctx.request_repaint_after(next_tick);
     }
 
     fn on_exit(&mut self) {
