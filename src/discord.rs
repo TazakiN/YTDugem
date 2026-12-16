@@ -388,10 +388,21 @@ fn worker(
                 }
             }
         }
-        if let Err(mpsc::RecvTimeoutError::Disconnected) =
-            rx.recv_timeout(Duration::from_millis(50))
-        {
-            break;
+        if desired.is_none() && connection.is_none() {
+            if rx.recv().is_err() {
+                break;
+            }
+        } else {
+            let wait = if connection.is_none() {
+                retry
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(2))
+            } else {
+                Duration::from_millis(250)
+            };
+            if let Err(mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(wait) {
+                break;
+            }
         }
     }
     if let Some(mut pipe) = connection {
