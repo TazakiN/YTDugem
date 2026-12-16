@@ -108,10 +108,16 @@ fn main() -> eframe::Result {
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
+    // Prefer the integrated GPU on dual-GPU laptops so a music player does not wake the dGPU.
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
+        setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
+    }
     let options = eframe::NativeOptions {
         viewport,
         // Liquid Glass draws its live blur through egui_glass's wgpu paint callbacks.
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         ..Default::default()
     };
     eframe::run_native(
