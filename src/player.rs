@@ -43,9 +43,17 @@ struct StreamKey {
 /// hours; half an hour keeps replays, Previous and re-picks instant without leaning on that.
 const STREAM_TTL: Duration = Duration::from_secs(30 * 60);
 
+/// How long a track whose fast-path `VISIONOS` stream failed (e.g. HTTP 403) bypasses `VISIONOS`
+/// and resolves through `yt-dlp`'s default client (with Deno) instead.
+const FAST_PATH_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+
 /// Resolved streams by `(video ID, options, auth generation)`, so playing a track again needs no
 /// request at all while isolating Premium / music-only / account routes.
 static STREAMS: std::sync::Mutex<Vec<(StreamKey, Stream, Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Video IDs whose fast-path `VISIONOS` URL failed to open in mpv recently.
+static FAST_PATH_FAILED: std::sync::Mutex<Vec<(String, Instant)>> =
     std::sync::Mutex::new(Vec::new());
 
 static WARM_LAST: std::sync::Mutex<Option<(String, StreamOptions, u64, Instant)>> =
@@ -92,7 +100,13 @@ pub fn resolve_stream(source: &str, options: StreamOptions) -> Option<Stream> {
     } else {
         format!("https://music.youtube.com/watch?v={target_id}")
     };
-    let stream = resolve_stream_for_target(&target_id, &target_source, options.premium_audio)?;
+    let skip_fast_path = fast_path_blocked(&id) || fast_path_blocked(&target_id);
+    let stream = resolve_stream_for_target(
+        &target_id,
+        &target_source,
+        options.premium_audio,
+        skip_fast_path,
+    )?;
     cache_stream(&id, options, &stream);
     Some(stream)
 }
@@ -101,26 +115,32 @@ fn resolve_stream_for_target(
     target_id: &str,
     target_source: &str,
     premium_audio: bool,
+    skip_fast_path: bool,
 ) -> Option<Stream> {
     if premium_audio {
         if let Some(session) = crate::auth::snapshot() {
-            if let Ok((url, _)) = crate::services::audio_stream_premium(target_id, &session) {
-                return Some(Stream {
-                    url,
-                    headers: vec![
-                        (
-                            "User-Agent".into(),
-                            crate::services::WEB_REMIX_USER_AGENT.into(),
-                        ),
-                        ("Origin".into(), "https://music.youtube.com".into()),
-                        ("Referer".into(), "https://music.youtube.com/".into()),
-                    ],
-                });
+            if !skip_fast_path {
+                if let Ok((url, _)) = crate::services::audio_stream_premium(target_id, &session) {
+                    return Some(Stream {
+                        url,
+                        headers: vec![
+                            (
+                                "User-Agent".into(),
+                                crate::services::WEB_REMIX_USER_AGENT.into(),
+                            ),
+                            ("Origin".into(), "https://music.youtube.com".into()),
+                            ("Referer".into(), "https://music.youtube.com/".into()),
+                        ],
+                    });
+                }
             }
             if let Some(stream) = resolve_youtube_authenticated(target_source) {
                 return Some(stream);
             }
         }
+    }
+    if skip_fast_path {
+        return resolve_youtube_default(target_source);
     }
     match crate::services::audio_stream(target_id) {
         Ok((url, _)) => Some(Stream {
@@ -130,7 +150,7 @@ fn resolve_stream_for_target(
                 crate::services::BROWSER_USER_AGENT.into(),
             )],
         }),
-        Err(_) => resolve_youtube(target_source),
+        Err(_) => resolve_youtube(target_source).or_else(|| resolve_youtube_default(target_source)),
     }
 }
 
@@ -168,11 +188,27 @@ pub fn warm_stream(source: &str, options: StreamOptions) {
     });
 }
 
-/// Drop a cached stream that turned out not to play, so the next try resolves it afresh.
+/// Drop a cached stream that turned out not to play, and mark its video ID so the retry bypasses
+/// the `VISIONOS` fast path (which YouTube occasionally rejects with HTTP 403) and falls back to
+/// `yt-dlp`'s default client.
 pub fn forget_stream(source: &str) {
-    if let (Some(id), Ok(mut cache)) = (video_id(source), STREAMS.lock()) {
+    let Some(id) = video_id(source) else { return };
+    if let Ok(mut cache) = STREAMS.lock() {
         cache.retain(|(key, _, _)| key.id != id);
     }
+    if let Ok(mut failed) = FAST_PATH_FAILED.lock() {
+        failed.retain(|(failed_id, at)| *failed_id != id && at.elapsed() < FAST_PATH_COOLDOWN);
+        failed.push((id, Instant::now()));
+    }
+}
+
+fn fast_path_blocked(id: &str) -> bool {
+    let Ok(failed) = FAST_PATH_FAILED.lock() else {
+        return false;
+    };
+    failed
+        .iter()
+        .any(|(failed_id, at)| failed_id == id && at.elapsed() < FAST_PATH_COOLDOWN)
 }
 
 /// Drops all cached streams and hover-warm cooldowns (e.g. when playback options or the active
@@ -180,6 +216,9 @@ pub fn forget_stream(source: &str) {
 pub fn clear_streams() {
     if let Ok(mut cache) = STREAMS.lock() {
         cache.clear();
+    }
+    if let Ok(mut failed) = FAST_PATH_FAILED.lock() {
+        failed.clear();
     }
     if let Ok(mut last) = WARM_LAST.lock() {
         *last = None;
@@ -213,19 +252,26 @@ fn video_id(source: &str) -> Option<String> {
 /// play (age-restricted, members-only, private) returns `None`, and the caller falls back to the
 /// signed-in hook.
 fn resolve_youtube(source: &str) -> Option<Stream> {
-    resolve_youtube_with_cookies(source, None)
+    resolve_youtube_with_cookies(source, None, true)
+}
+
+/// Cookie-less yt-dlp extraction using yt-dlp's default client (with Deno), used when the
+/// `VISIONOS` fast path returns a URL that YouTube refuses with HTTP 403.
+fn resolve_youtube_default(source: &str) -> Option<Stream> {
+    resolve_youtube_with_cookies(source, None, false)
 }
 
 /// Signed-in yt-dlp extraction without the `visionos` client override so YouTube serves
 /// Premium high-bitrate formats (itag 774 / 141) when the signed-in account holds Premium.
 fn resolve_youtube_authenticated(source: &str) -> Option<Stream> {
     let cookies = crate::auth::cookie_file().ok()??;
-    resolve_youtube_with_cookies(source, Some(cookies.path()))
+    resolve_youtube_with_cookies(source, Some(cookies.path()), false)
 }
 
 fn resolve_youtube_with_cookies(
     source: &str,
     cookie_path: Option<&std::path::Path>,
+    use_visionos: bool,
 ) -> Option<Stream> {
     let ytdlp = std::env::var_os("BITCHORD_YTDLP").unwrap_or_else(|| "yt-dlp".into());
     let mut cmd = Command::new(ytdlp);
@@ -243,7 +289,7 @@ fn resolve_youtube_with_cookies(
     ]);
     if let Some(cookies) = cookie_path {
         cmd.arg("--cookies").arg(cookies);
-    } else {
+    } else if use_visionos {
         cmd.args(["--extractor-args", "youtube:player_client=visionos"]);
     }
     let mut child = cmd
@@ -2365,9 +2411,11 @@ mod tests {
         super::forget_stream(source);
         assert_eq!(super::cached_stream(id, standard_opts), None);
         assert_eq!(super::cached_stream(id, premium_opts), None);
+        assert!(super::fast_path_blocked(id));
 
         super::cache_stream(id, premium_opts, &premium_stream);
         super::clear_streams();
         assert_eq!(super::cached_stream(id, premium_opts), None);
+        assert!(!super::fast_path_blocked(id));
     }
 }
