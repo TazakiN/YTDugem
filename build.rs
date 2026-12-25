@@ -17,8 +17,8 @@ fn main() {
         winresource::WindowsResource::new()
             .set_icon("assets/icon/icon.ico")
             // Windows shows these as the program's name. Unset, they're the package's.
-            .set("ProductName", "Aeri")
-            .set("FileDescription", "Aeri")
+            .set("ProductName", "YTDugem")
+            .set("FileDescription", "YTDugem")
             .set_manifest(MANIFEST)
             .compile()
             .expect("failed to embed Windows icon");

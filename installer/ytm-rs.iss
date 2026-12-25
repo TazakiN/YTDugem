@@ -6,30 +6,32 @@
 ; ARM64: cargo build --release --target aarch64-pc-windows-msvc, then
 ;   iscc /DArm64 installer\ytm-rs.iss  ->  aeri-setup-<version>-arm64.exe
 
-#define AppName "Aeri"
-; A nightly build passes its own: iscc /DAppVersion=0.2.34-nightly.20261110
+#define AppName "YTDugem"
+; A nightly build passes its own: iscc /DAppVersion=0.6.1-nightly.20261110
 #ifndef AppVersion
-  #define AppVersion "0.5.0"
+  #define AppVersion "0.6.0"
 #endif
-#define AppExe "ytm-rs.exe"
+#define AppExe "YTDugem.exe"
 #ifdef Arm64
   #define Arch "arm64"
-  #define Suffix "-arm64"
+  #define WinArch "arm64"
   #define BinDir "..\target\aarch64-pc-windows-msvc\release"
 #else
   #define Arch "x64compatible"
-  #define Suffix ""
+  #define WinArch "x86_64"
   #define BinDir "..\target\release"
 #endif
 
 [Setup]
-AppId={{6E0B7C4A-2D1F-4C8E-9B3A-7F5D1E2A9C40}
+; Preserve YTDugem's original AppId so upgrades from 0.5.1 replace the existing entry cleanly.
+AppId={{C8AB3870-DAD2-4919-849F-1B729CD32A70}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppPublisher=grapedjuice
-AppPublisherURL=https://aerimusic.app
-AppSupportURL=https://github.com/grapedjuice/ytm-rs/issues
-DefaultDirName={autopf}\{#AppName}
+AppPublisher=YTDugem contributors
+AppPublisherURL=https://github.com/TazakiN/YTDugem
+AppSupportURL=https://github.com/TazakiN/YTDugem/issues
+AppUpdatesURL=https://github.com/TazakiN/YTDugem/releases
+DefaultDirName={localappdata}\Programs\YTDugem
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 ; Not the folder of an install from before the rename: RemoveOldShortcuts empties that one.
@@ -40,7 +42,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed={#Arch}
 ArchitecturesInstallIn64BitMode={#Arch}
 MinVersion=10.0
-OutputBaseFilename=aeri-setup-{#AppVersion}{#Suffix}
+OutputBaseFilename=YTDugem-windows-{#WinArch}-setup
 Compression=lzma2/ultra
 SolidCompression=yes
 WizardStyle=modern
@@ -87,8 +89,14 @@ Root: HKA; Subkey: "Software\Classes\aeri\shell\open\command"; ValueType: string
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "ytm-rs"; Flags: uninsdeletevalue dontcreatekey
 
 [UninstallDelete]
-; Installers downloaded by the in-app updater.
-Type: filesandordirs; Name: "{userappdata}\ytm-rs\data\updates"
+; Installers downloaded by the in-app updater, plus legacy 0.5.1 runtime folders if present.
+Type: filesandordirs; Name: "{userappdata}\YTDugem\data\updates"
+Type: filesandordirs; Name: "{app}\.update"
+Type: filesandordirs; Name: "{app}\.tools-download"
+Type: filesandordirs; Name: "{app}\tools"
+Type: files; Name: "{app}\runtime-sources.json"
+Type: filesandordirs; Name: "{app}\third-party"
+Type: filesandordirs; Name: "{app}\source"
 ; The app's own Start menu shortcut on an all-users install, for a custom app icon, by its
 ; name now and from before the rename.
 Type: files; Name: "{userprograms}\{#AppName}\{#AppName}.lnk"
@@ -114,7 +122,7 @@ var
   Id, Ico: String;
 begin
   Result := ExpandConstant('{app}\{#AppExe}');
-  if not LoadStringFromFile(ExpandConstant('{userappdata}\ytm-rs\data\app_icon'), Saved) then
+  if not LoadStringFromFile(ExpandConstant('{userappdata}\YTDugem\data\app_icon'), Saved) then
     Exit;
   Id := Trim(String(Saved));
   // Only a name from the list: never a path, nor an icon an older version left behind.

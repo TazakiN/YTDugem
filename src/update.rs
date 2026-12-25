@@ -60,9 +60,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-const ALL_RELEASES: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases";
-const BY_TAG: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases/tags/v";
-pub const RELEASES: &str = "https://github.com/grapedjuice/ytm-rs/releases";
+const ALL_RELEASES: &str = "https://api.github.com/repos/TazakiN/YTDugem/releases";
+const BY_TAG: &str = "https://api.github.com/repos/TazakiN/YTDugem/releases/tags/v";
+pub const RELEASES: &str = "https://github.com/TazakiN/YTDugem/releases";
 
 /// The first argument of the staged helper (see [`apply_main`]).
 const APPLY_FLAG: &str = "--apply-update";
@@ -341,6 +341,13 @@ fn kind() -> Kind {
 
 /// The release asset a copy updates from, by the name `app` (one of `ASSET_APPS`).
 fn asset_name(app: &str, kind: Kind, version: &str, os: &str, arch: &str) -> String {
+    if os == "windows" && app == "ytdugem" {
+        let win_arch = if arch == "aarch64" { "arm64" } else { "x86_64" };
+        return match kind {
+            Kind::Portable => format!("YTDugem-windows-{win_arch}.zip"),
+            _ => format!("YTDugem-windows-{win_arch}-setup.exe"),
+        };
+    }
     match kind {
         Kind::Pacman => return pacman_package(app, version, arch),
         Kind::Rpm => return rpm_package(app, version, arch),
@@ -368,15 +375,35 @@ fn asset_name(app: &str, kind: Kind, version: &str, os: &str, arch: &str) -> Str
 /// The asset of `release` a copy updates from, by the app's name or else its old one.
 fn find_asset<'a>(release: &'a serde_json::Value, kind: Kind, version: &str, os: &str, arch: &str) -> Option<&'a serde_json::Value> {
     let assets = release["assets"].as_array()?;
+    if os == "windows" {
+        let want = asset_name("ytdugem", kind, version, os, arch);
+        if let Some(found) = assets.iter().find(|a| a["name"] == want.as_str()) {
+            return Some(found);
+        }
+    }
     ASSET_APPS.iter().find_map(|app| {
         let want = asset_name(app, kind, version, os, arch);
         assets.iter().find(|a| a["name"] == want.as_str())
     })
 }
 
-/// The portable build's folder: the download ships a `portable.txt` beside the exe
-/// (on macOS inside the app bundle, where code signing allows it), which keeps
-/// settings in `data` next to it (next to the bundle) and has updates replace it in place.
+/// Whether `dir` looks like a Cargo build output directory (`.../target/debug` or `.../target/release`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_cargo_target_dir(dir: &Path) -> bool {
+    let Some(leaf) = dir.file_name().and_then(|n| n.to_str()) else { return false };
+    let is_profile = leaf.eq_ignore_ascii_case("debug") || leaf.eq_ignore_ascii_case("release");
+    is_profile
+        && dir
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("target")))
+}
+
+/// The portable build's folder: on Windows, any non-installed YTDugem folder outside
+/// `target/` (so upgrades from YTDugem 0.5.1 portable stay portable without needing a
+/// `portable.txt` that would collide with installed copies); on other platforms, a
+/// `portable.txt` marker beside the binary.
 pub fn portable_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     if let Some(app) = bundle_of(&exe) {
@@ -391,6 +418,13 @@ pub fn portable_dir() -> Option<PathBuf> {
         return app.parent().map(Path::to_path_buf);
     }
     let dir = exe.parent()?.to_path_buf();
+    if cfg!(windows) {
+        if dir.join("unins000.exe").exists() {
+            return None;
+        }
+        let is_ytdugem = exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("YTDugem.exe"));
+        return (dir.join("portable.txt").exists() || (is_ytdugem && !is_cargo_target_dir(&dir))).then_some(dir);
+    }
     dir.join("portable.txt").exists().then_some(dir)
 }
 
@@ -402,6 +436,43 @@ pub fn clean_portable() {
     {
         let _ = std::fs::remove_file(exe.with_extension("exe.old"));
         let _ = std::fs::remove_file(exe.with_extension("exe.new"));
+    }
+}
+
+/// Remove leftovers from YTDugem 0.5.1 and earlier (`.update/` from the old in-app
+/// updater and the legacy `tools/` runtime folder that `ytm-rs` no longer uses).
+pub fn clean_legacy_ytdugem() {
+    if !cfg!(windows) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(dir) = exe.parent().map(Path::to_path_buf) else { return };
+    if is_cargo_target_dir(&dir) {
+        return;
+    }
+    let has_update = dir.join(".update").exists();
+    let has_legacy_tools = dir.join("runtime-sources.json").is_file() || dir.join("tools").join("mpv.exe").is_file();
+    if !has_update && !has_legacy_tools {
+        return;
+    }
+    std::thread::spawn(move || clean_legacy_dir(&dir, has_update, has_legacy_tools));
+}
+
+fn clean_legacy_dir(dir: &Path, clean_update: bool, clean_tools: bool) {
+    if clean_update {
+        let staging = dir.join(".update");
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&staging).is_ok() || !staging.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    if clean_tools {
+        for folder in ["tools", ".tools-download", "third-party", "source"] {
+            let _ = std::fs::remove_dir_all(dir.join(folder));
+        }
+        let _ = std::fs::remove_file(dir.join("runtime-sources.json"));
     }
 }
 
@@ -505,7 +576,7 @@ pub fn apply_main() -> bool {
         }
         // Even after a failure: the installer rolls back, so the old version is still there.
         // After this helper exits, so the next launch can delete it.
-        let exe = Path::new(dir).join("ytm-rs.exe");
+        let exe = Path::new(dir).join("YTDugem.exe");
         if relaunch == "1" && exe.exists() {
             start_after_exit(&exe);
         }
@@ -896,7 +967,7 @@ fn all_users(dir: &Path) -> bool {
     let read = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6E0B7C4A-2D1F-4C8E-9B3A-7F5D1E2A9C40}_is1"),
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{C8AB3870-DAD2-4919-849F-1B729CD32A70}_is1"),
             w!("InstallLocation"),
             RRF_RT_REG_SZ,
             None,
@@ -1045,7 +1116,10 @@ fn unzip_exe(zip: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     }
     let status = cmd.status()?;
     #[cfg(windows)]
-    let exe = dir.join("ytm-rs.exe");
+    let exe = {
+        let nested = dir.join("YTDugem").join("YTDugem.exe");
+        if nested.is_file() { nested } else { dir.join("YTDugem.exe") }
+    };
     // Everything is in one top-level folder: the binary, or on macOS the app bundle.
     #[cfg(not(windows))]
     let exe = std::fs::read_dir(dir)?
@@ -1131,7 +1205,7 @@ fn rate_limit_wait(status: reqwest::StatusCode, headers: &reqwest::header::Heade
 }
 
 fn client() -> anyhow::Result<reqwest::Client> {
-    Ok(crate::proxy::apply(reqwest::Client::builder()).user_agent(concat!("Aeri/", env!("CARGO_PKG_VERSION"))).connect_timeout(std::time::Duration::from_secs(10)).read_timeout(std::time::Duration::from_secs(30)).build()?)
+    Ok(crate::proxy::apply(reqwest::Client::builder()).user_agent(concat!("YTDugem/", env!("CARGO_PKG_VERSION"))).connect_timeout(std::time::Duration::from_secs(10)).read_timeout(std::time::Duration::from_secs(30)).build()?)
 }
 
 #[cfg(test)]
@@ -1508,5 +1582,35 @@ name=io.github.grapedjuice.ytm-rs
             let later = feed(&[release("v0.4.2-nightly.20261210", true), release("v0.4.1", false)]);
             assert_eq!(update(&later, "0.4.0-nightly.20261126", true).as_deref(), Some("v0.4.2-nightly.20261210"));
         }
+    }
+
+    #[test]
+    fn ytdugem_windows_assets_and_legacy_cleanup() {
+        let rel = json!({
+            "assets": [
+                { "name": "YTDugem-windows-x86_64.zip" },
+                { "name": "YTDugem-windows-x86_64-setup.exe" },
+            ]
+        });
+        assert_eq!(find_asset(&rel, Kind::Portable, "0.6.0", "windows", "x86_64").unwrap()["name"], "YTDugem-windows-x86_64.zip");
+        assert_eq!(find_asset(&rel, Kind::Installed, "0.6.0", "windows", "x86_64").unwrap()["name"], "YTDugem-windows-x86_64-setup.exe");
+
+        assert!(super::is_cargo_target_dir(std::path::Path::new(r"C:\repo\target\debug")));
+        assert!(super::is_cargo_target_dir(std::path::Path::new(r"C:\repo\target\x86_64-pc-windows-msvc\release")));
+        assert!(!super::is_cargo_target_dir(std::path::Path::new(r"C:\Users\me\AppData\Local\Programs\YTDugem")));
+
+        let root = std::env::temp_dir().join(format!("ytdugem-legacy-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".update/old")).unwrap();
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        std::fs::write(root.join("tools/mpv.exe"), b"old").unwrap();
+        std::fs::write(root.join("runtime-sources.json"), b"{}").unwrap();
+        std::fs::write(root.join("YTDugem.exe"), b"new").unwrap();
+        super::clean_legacy_dir(&root, true, true);
+        assert!(!root.join(".update").exists());
+        assert!(!root.join("tools").exists());
+        assert!(!root.join("runtime-sources.json").exists());
+        assert!(root.join("YTDugem.exe").is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
