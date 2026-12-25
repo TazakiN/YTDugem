@@ -1,9 +1,9 @@
-* text=auto eol=lf
-*.ps1 text eol=crlf
-*.bat text eol=crlf
-*.cmd text eol=crlf
-*.ico binary
-*.png binary
-*.ttf binary
-*.zip binary
-Cargo.lock linguist-generated=true
+*.iss linguist-detectable=false
+*.sh linguist-detectable=false
+*.nix linguist-detectable=false
+*.ftl linguist-detectable=false
+site/** linguist-documentation
+assets/ejs/** linguist-vendored
+linux/** text eol=lf
+macos/** text eol=lf
+.github/scripts/** text eol=lf

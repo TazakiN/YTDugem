@@ -1,29 +1,18 @@
 # Security Policy
 
-## Supported versions
+## Supported Versions
 
-Security fixes are provided for the latest release and the `main` branch. Older portable ZIP releases are not supported.
+| Version | Supported          |
+| ------- | ------------------ |
+| 0.3.x   | :white_check_mark: |
+| < 0.3   | :x:                |
 
-## Reporting a vulnerability
+## Reporting a Vulnerability
 
-Do not open a public issue, discussion or pull request for a security problem.
+Please don't report security vulnerabilities through public GitHub issues, discussions or pull requests.
 
-Report it privately through GitHub Security Advisories:
+Instead, report them through GitHub's [private vulnerability reporting](https://github.com/grapedjuice/ytm-rs/security/advisories/new). You can find out more about the process [here](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability).
 
-<https://github.com/TazakiN/YTDugem/security/advisories/new>
+You should get a reply within 7 days. If the vulnerability is accepted, a fix will be released and a security advisory published, crediting you unless you ask not to be. If it's declined, you'll be told why.
 
-You can also use "Report a vulnerability" on the repository's Security tab.
-
-Please include:
-
-- The affected version or commit, and your operating system.
-- Steps to reproduce, or a proof of concept.
-- The impact you expect.
-
-## Scope notes
-
-YTDugem stores YouTube session cookies and API keys. They are protected with Windows DPAPI on Windows and with 0700/0600 file permissions on Unix. Areas of particular interest include credential storage, the sign-in flow, arguments passed to external programs (mpv, yt-dlp, FFmpeg), verification of runtime downloads, and local inter-process communication.
-
-Never include cookies, `Cookie` headers, tokens or API keys in a report, log excerpt, screenshot or proof of concept. Redact them. If you have exposed a real key or session, revoke or rotate it with the provider.
-
-Issues in third-party services (YouTube, Google, lyrics providers and similar) should be reported to those providers.
+Please don't disclose the vulnerability publicly until a fix has been released.

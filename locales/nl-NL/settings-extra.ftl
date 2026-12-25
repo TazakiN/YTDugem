@@ -1,0 +1,48 @@
+### Options and descriptions used in Settings.
+
+extra-renderer-desc = Gebruikt { $api } (wgpu) in plaats van OpenGL. Kost ongeveer drie keer zoveel geheugen. Probeer dit bij weergaveproblemen met OpenGL. Als { $api } niet start, schakelt de app terug.
+extra-channel-release-desc = Stabiele versies zijn voor dagelijks gebruik. Nachtelijke builds zijn experimenteel en kunnen fouten bevatten.
+extra-theme-accessible-name = Thema: { $name }
+extra-built-in = Ingebouwd
+extra-theme-author = door { $name }
+extra-theme-source = Van { $source }
+extra-system-shortcuts = Globale sneltoetsen
+extra-system-shortcuts-desc = Werken ook met een andere app vooraan of met het venster geminimaliseerd of in het systeemvak.
+extra-shortcut-failed = Sneltoets kon niet worden opgeslagen
+extra-shortcut-missing = Geen toets gedetecteerd. Een andere app gebruikt deze sneltoets mogelijk al. Probeer een andere.
+extra-shortcut-hold = Houd ook { $keys } ingedrukt om typen in andere apps niet te onderscheppen.
+extra-shortcut-occupied = Al toegewezen aan ‘{ $command }’.
+extra-shortcut-press = Druk op de nieuwe sneltoets.
+extra-shortcut-wait = Wachten op een toets
+extra-shortcuts-wayland = Wayland laat geen toetsdetectie op de achtergrond toe. Gebruik de mediatoetsen van je desktop voor Aeri.
+extra-shortcuts-blocked = Het systeem liet Aeri geen sneltoetsen instellen.
+extra-unavailable-here = Hier niet beschikbaar
+extra-shortcut-app-conflict = Mogelijk in gebruik door een andere app
+extra-reset = Herstellen
+extra-shortcut-clear = Wissen
+extra-shortcuts-on = Systeembrede sneltoetsen gebruiken
+extra-shortcuts-focused = Alleen als dit venster vooraan staat
+extra-shortcuts-focused-desc = Als een andere app vooraan staat, krijgt die deze toetsen. Venster tonen of verbergen blijft werken.
+themes-installed = Geïnstalleerd
+themes-remove = Verwijderen
+themes-import = Themabestand importeren
+themes-top = Topthema’s van de community
+themes-browse = Alle thema’s bekijken
+themes-downloads =
+    { $count ->
+        [one] 1 download
+       *[other] { $count } downloads
+    }
+themes-by-and-downloads = door { $name } · { $downloads }
+themes-link-install = Dit thema installeren
+themes-applied = Thema { $name } toegepast
+themes-installed-toast = { $name } geïnstalleerd
+themes-removed = { $name } verwijderd
+themes-remove-failed = Kan { $name } niet verwijderen
+themes-already-included = { $name } is al inbegrepen
+themes-failed-unreachable = De themasite was niet bereikbaar. Controleer je verbinding en probeer het opnieuw.
+themes-failed-no-site = Thema’s van de site installeren is nog niet beschikbaar.
+themes-failed-not-found = Dat thema is niet gevonden. Het is mogelijk verwijderd.
+themes-failed-newer = Dit thema vereist een nieuwere versie van Aeri.
+themes-failed-invalid = Dat is geen geldig themabestand.
+themes-failed-save = Kan het thema niet opslaan.

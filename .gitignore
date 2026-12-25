@@ -1,11 +1,14 @@
-/target/
-/dist/
-/references/
-__pycache__/
-*.tmp
-# egui_kittest reference images; they depend on the GPU that drew them, so they stay local
-tests/snapshots/
-# Local git worktrees made by coding agents
-/.claude/worktrees/
-# Landing page build output (website/build.sh)
-/_site/
+/target
+
+installer/Output/
+.claude/
+
+server/target/
+server/smoke/target/
+server/build/
+server/.wrangler/
+server/node_modules/
+.playwright-cli/
+target-bisect/
+result
+/.wrangler/

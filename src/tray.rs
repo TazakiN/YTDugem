@@ -1,606 +1,692 @@
-//! Notification-area icon and menu, as upstream `DesktopTrayMenu`: what is playing, Play/Pause,
-//! Next, Previous, Open, Settings and Quit. Clicking the icon brings the window back.
+//! System tray icon, shown while "Close to tray" is on.
 //!
-//! The menu is the system's own, drawn dark to match the app, with the app's Phosphor icons
-//! rasterized beside each entry. Its tooltip names the track, as upstream's does.
+//! On Windows and macOS the icon is created on the UI thread (it owns the platform
+//! message window), so the app creates and drops it from `logic`. Clicks arrive on
+//! that thread's loop; they are queued here and the UI is woken to handle them.
+//!
+//! On Linux the icon is a StatusNotifierItem (ksni) on D-Bus. A thread of its own makes
+//! it, changes it and takes it away, so a slow bus can't hold up the UI. The desktop may
+//! have no tray, or get one later: `visible` says whether the icon has one to be in.
+//!
+//! The menu shows the song and has play/pause, next and previous, which do what the
+//! media keys do, and Recognize song.
 
-use eframe::egui;
-use egui_phosphor::{bytes, regular};
-use std::sync::mpsc::{self, Receiver};
-use tray_icon::{
-    menu::{Icon, IconMenuItem, Menu, MenuEvent, PredefinedMenuItem},
-    MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TrayAction {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cmd {
+    /// A left click on the icon: shows or hides the window, or plays/pauses if the setting says
+    /// so. A double-click is two of these (on Windows, its own event between them is ignored).
+    Click,
+    /// The menu's "Show"/"Hide" item: whichever it says.
     Toggle,
+    PlayPause,
     Next,
-    Previous,
-    Open,
-    Settings,
+    Prev,
+    Recognize,
     Quit,
 }
 
-/// Icon ink on the dark menu, and the app's accent for the now-playing line.
-const INK: [u8; 3] = [232, 232, 232];
-const ACCENT: [u8; 3] = [178, 208, 158];
-/// Menu text is capped well below Windows' limit so the menu stays a sensible width.
-const MENU_CHARS: usize = 56;
-/// `NOTIFYICONDATAW::szTip` holds 128 UTF-16 units, terminator included.
-const TOOLTIP_CHARS: usize = 120;
-/// Windows draws menu bitmaps at 16×16 whatever the display scale (muda's `to_hbitmap`).
-const ICON_PX: u16 = 16;
+static PENDING: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
+static INTERACTING: AtomicBool = AtomicBool::new(false);
 
-/// What the menu last showed: the track (title, artist) and whether it plays.
-type Shown = (Option<(String, String)>, bool);
+/// How soon a second click makes a double-click: the system's on Windows, macOS's default there.
+pub fn double_click_time() -> std::time::Duration {
+    #[cfg(windows)]
+    // SAFETY: no arguments; it only reads a setting.
+    return std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }.into());
+    #[cfg(not(windows))]
+    std::time::Duration::from_millis(500)
+}
+
+/// How wide the icon is made, in px: what the taskbar shows (16 at 100%, 24 at 150%), so Windows
+/// doesn't shrink a larger one and blur it.
+#[cfg(windows)]
+fn icon_size() -> u32 {
+    use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SM_CXSMICON};
+    // SAFETY: plain lookups; the taskbar's window is only asked for its DPI, which is 0 if it's gone.
+    let px = unsafe {
+        // No taskbar yet (signing in): the system's DPI.
+        let dpi = FindWindowW(windows::core::w!("Shell_TrayWnd"), None).map_or(0, |h| GetDpiForWindow(h));
+        GetSystemMetricsForDpi(SM_CXSMICON, if dpi == 0 { GetDpiForSystem() } else { dpi })
+    };
+    px.max(16) as u32
+}
+
+#[cfg(not(windows))]
+fn icon_size() -> u32 {
+    32
+}
+
+/// The tray can't work on this system (Linux: the desktop has none, or there's no D-Bus):
+/// the setting turns itself off and says why under it.
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct Unsupported(pub String);
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Now {
+    /// "Title — Artist", or None when nothing's playing.
+    song: Option<String>,
+    playing: bool,
+}
 
 pub struct Tray {
-    icon: TrayIcon,
-    now_playing: IconMenuItem,
-    play: IconMenuItem,
-    skips: [IconMenuItem; 2],
-    /// Play, then Pause.
-    play_icons: [Option<Icon>; 2],
-    actions: Receiver<TrayAction>,
-    shown: Option<Shown>,
+    #[cfg(not(target_os = "linux"))]
+    icon: Icon,
+    /// Changes for the icon's thread to make. Dropped, the thread takes the icon away.
+    #[cfg(target_os = "linux")]
+    changes: std::sync::mpsc::Sender<Change>,
+    /// Whether the desktop has a tray now.
+    #[cfg(target_os = "linux")]
+    online: std::sync::Arc<AtomicBool>,
+    /// What the "Show"/"Hide" item says now: true for "Hide".
+    shown: bool,
+    /// The song the menu and tooltip show now, and whether it says "Pause".
+    now: Now,
 }
 
 impl Tray {
-    /// Build the icon on the GUI thread (its hidden window lives on that thread's message loop).
-    /// Clicks wake the app with a repaint; the app keeps running while in the tray (see
-    /// [`hide_window`]) and restores the window itself.
-    pub fn new(ctx: &egui::Context) -> Option<Self> {
-        dark_menus();
-        let item = |text: &str, font: &[u8], glyph: &str, ink| {
-            IconMenuItem::new(text, true, menu_icon(font, glyph, ink), None)
-        };
-        let now_playing = item(
-            "Nothing playing",
-            bytes::fill::FONT,
-            regular::MUSIC_NOTES,
-            ACCENT,
-        );
-        now_playing.set_enabled(false);
-        let play_icons =
-            [regular::PLAY, regular::PAUSE].map(|g| menu_icon(bytes::fill::FONT, g, INK));
-        let play = IconMenuItem::new("Play", true, play_icons[0].clone(), None);
-        let next = item("Next", bytes::fill::FONT, regular::SKIP_FORWARD, INK);
-        let previous = item("Previous", bytes::fill::FONT, regular::SKIP_BACK, INK);
-        let open = item(
-            "Open YTDugem",
-            bytes::regular::FONT,
-            regular::APP_WINDOW,
-            INK,
-        );
-        let settings = item("Settings", bytes::regular::FONT, regular::GEAR_SIX, INK);
-        let quit = item("Quit YTDugem", bytes::regular::FONT, regular::POWER, INK);
-        let menu = Menu::new();
-        menu.append_items(&[
-            &now_playing,
-            &PredefinedMenuItem::separator(),
+    /// `wake` is called (from the UI thread's message loop / tray thread) after each click.
+    /// `wait` (Linux): with no tray yet, keep the icon ready for when there is one, as at
+    /// sign-in, where the app can start before the desktop's tray does. Without it that's
+    /// `Unsupported`.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn new(icon: &crate::appicon::Variant, wait: bool, wake: impl Fn() + Send + Sync + Clone + 'static) -> anyhow::Result<Self> {
+        let size = icon_size();
+        let png = icon.rgba(size).ok_or_else(|| anyhow::anyhow!("icon doesn't decode"))?;
+        log::debug!("tray icon: {} at {size} px", icon.id);
+        #[cfg(not(target_os = "linux"))]
+        return Ok(Self { icon: build(png, wake)?, shown: false, now: Now::default() });
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::mpsc::{RecvTimeoutError, channel};
+            // ksni only says when the tray goes and comes back, so it's there until it says not.
+            let online = std::sync::Arc::new(AtomicBool::new(true));
+            let tray = LinuxTray::new(png, online.clone(), wake);
+            let (changes, to_make) = channel::<Change>();
+            let (tx, made) = channel();
+            std::thread::Builder::new().name("tray".into()).spawn(move || {
+                use ksni::blocking::TrayMethods;
+                // A Flatpak may not own the icon's usual D-Bus name: the sandbox refuses it,
+                // and the tray takes the connection's own name as well.
+                let handle = match tray.disable_dbus_name(crate::update::flatpak()).assume_sni_available(wait).spawn() {
+                    Ok(handle) => handle,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                let _ = tx.send(Ok(()));
+                // Ends when the `Tray` is dropped: at once if `new` had already given up.
+                for change in to_make {
+                    handle.update(change);
+                }
+                handle.shutdown().wait();
+            })?;
+            match made.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Ok(())) => Ok(Self { changes, online, shown: false, now: Now::default() }),
+                Ok(Err(e)) => Err(failed(e, wait)),
+                Err(RecvTimeoutError::Timeout) => Err(anyhow::anyhow!("D-Bus didn't take the icon within 5 s")),
+                Err(RecvTimeoutError::Disconnected) => Err(anyhow::anyhow!("making the icon panicked")),
+            }
+        }
+    }
+
+    /// Whether there's an icon to bring the window back with. On Linux there isn't while
+    /// the desktop has no tray (not started yet, turned off or restarting).
+    pub fn visible(&self) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        return true;
+        #[cfg(target_os = "linux")]
+        self.online.load(Ordering::Relaxed)
+    }
+
+    /// Say "Hide Aeri" while the window is on screen, else "Show Aeri".
+    pub fn set_shown(&mut self, shown: bool) {
+        if shown == self.shown {
+            return;
+        }
+        self.shown = shown;
+        #[cfg(not(target_os = "linux"))]
+        self.icon.set_shown(shown);
+        #[cfg(target_os = "linux")]
+        let _ = self.changes.send(Box::new(move |t| t.shown = shown));
+    }
+
+    /// The song (title and artists) in the menu and the tooltip, and "Pause" while it plays.
+    pub fn set_now(&mut self, song: Option<(&str, &str)>, playing: bool) {
+        let song = song.map(|(title, artist)| if artist.is_empty() { title.to_owned() } else { format!("{title} — {artist}") });
+        let now = Now { song, playing };
+        if now == self.now {
+            return;
+        }
+        self.now = now.clone();
+        #[cfg(not(target_os = "linux"))]
+        self.icon.set_now(&now);
+        #[cfg(target_os = "linux")]
+        let _ = self.changes.send(Box::new(move |t| t.set_now(now)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+type Change = Box<dyn FnOnce(&mut LinuxTray) + Send>;
+
+/// Why there's no icon. Someone turning the setting on is told it can't work here; with
+/// `wait` it was on already, and one launch without D-Bus shouldn't turn it off.
+#[cfg(target_os = "linux")]
+fn failed(e: ksni::Error, wait: bool) -> anyhow::Error {
+    if wait {
+        return e.into();
+    }
+    log::warn!("tray: {e}");
+    Unsupported(crate::tr!("settings-tray-no-host").to_owned()).into()
+}
+
+/// The song for a tooltip that may read it as markup. Only one with a "<" is escaped:
+/// KDE shows the rest as plain text, where "&amp;" would stay "&amp;".
+#[cfg(target_os = "linux")]
+fn tooltip_song(song: &str) -> String {
+    if !song.contains('<') {
+        return song.to_owned();
+    }
+    song.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// "Aeri", with the song under it, on Windows and macOS. Windows cuts a tooltip off at
+/// 127 characters (UTF-16 ones), so a long one ends in "…" there instead.
+#[cfg(any(not(target_os = "linux"), test))]
+fn tooltip(song: Option<&str>) -> String {
+    let Some(song) = song else { return "YTDugem".to_owned() };
+    cut(&format!("YTDugem\n{song}"), 127, |g| g.encode_utf16().count())
+}
+
+/// The song line at the top of the menu. The menu is as wide as its widest item, so a
+/// long title would stretch it across the screen; past 60 letters it ends in "…".
+fn menu_song(song: &str) -> String {
+    cut(song, 60, |_| 1)
+}
+
+/// `s`, or as much of it as fits in `max` with a "…" after, where `len` measures each
+/// letter. It's cut between letters as a reader sees them (an accent or an emoji made
+/// of several characters stays whole).
+fn cut(s: &str, max: usize, len: impl Fn(&str) -> usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    if s.graphemes(true).map(&len).sum::<usize>() <= max {
+        return s.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = len("…");
+    for g in s.graphemes(true) {
+        used += len(g);
+        if used > max {
+            break;
+        }
+        out.push_str(g);
+    }
+    // No space before the "…".
+    out.truncate(out.trim_end().len());
+    out.push('…');
+    out
+}
+
+/// Add a small, opaque play/pause badge without changing the selected app icon underneath it.
+/// The badge is drawn into the bitmap so Windows, macOS and Linux show the same state.
+fn state_badge(mut image: image::RgbaImage, playing: bool) -> image::RgbaImage {
+    let side = image.width().min(image.height());
+    if side < 8 {
+        return image;
+    }
+    let cx = image.width() as f32 * 0.76;
+    let cy = image.height() as f32 * 0.76;
+    let radius = side as f32 * 0.235;
+    let blend = |dst: &mut image::Rgba<u8>, src: [u8; 4]| {
+        let sa = src[3] as f32 / 255.0;
+        let da = dst[3] as f32 / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a == 0.0 {
+            *dst = image::Rgba([0, 0, 0, 0]);
+            return;
+        }
+        for i in 0..3 {
+            dst[i] = (((src[i] as f32 * sa) + (dst[i] as f32 * da * (1.0 - sa))) / out_a).round() as u8;
+        }
+        dst[3] = (out_a * 255.0).round() as u8;
+    };
+    for y in 0..image.height() {
+        for x in 0..image.width() {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            if dx * dx + dy * dy <= radius * radius {
+                blend(image.get_pixel_mut(x, y), [20, 20, 20, 235]);
+            }
+        }
+    }
+    // Kept well inside the disc, so a dark ring shows around the glyph.
+    let half_h = side as f32 * 0.14;
+    let top = (cy - half_h).round().max(0.0) as u32;
+    let bottom = (cy + half_h).round().min(image.height() as f32) as u32;
+    if playing {
+        // Whole pixels, so both bars come out the same width at every size.
+        let bar = (side as f32 * 0.09).round().max(1.0) as u32;
+        let gap = (side as f32 * 0.105).round().max(1.0) as u32;
+        let left = (cx - (2 * bar + gap) as f32 / 2.0).round().max(0.0) as u32;
+        for bar_left in [left, left + bar + gap] {
+            for y in top..bottom {
+                for x in bar_left..(bar_left + bar).min(image.width()) {
+                    blend(image.get_pixel_mut(x, y), [255, 255, 255, 255]);
+                }
+            }
+        }
+    } else {
+        // Sits a little right of centre, where a play triangle looks centred.
+        let left = (cx - side as f32 * 0.09).round().max(0.0) as u32;
+        let length = side as f32 * 0.27;
+        let mid = (top + bottom) as f32 / 2.0;
+        let half = (bottom - top) as f32 / 2.0;
+        for y in top..bottom {
+            let fy = (y as f32 + 0.5 - mid).abs();
+            let to = left + (length * (1.0 - fy / half)).round() as u32;
+            for x in left..to.min(image.width()) {
+                blend(image.get_pixel_mut(x, y), [255, 255, 255, 255]);
+            }
+        }
+    }
+    image
+}
+
+fn tray_image(image: image::RgbaImage, now: &Now) -> image::RgbaImage {
+    if now.song.is_some() {
+        state_badge(image, now.playing)
+    } else {
+        image
+    }
+}
+
+fn push(cmd: Cmd, wake: &impl Fn()) {
+    INTERACTING.store(true, Ordering::Relaxed);
+    PENDING.lock().unwrap().push(cmd);
+    wake();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn interact(wake: &impl Fn()) {
+    INTERACTING.store(true, Ordering::Relaxed);
+    wake();
+}
+
+/// Clicks since the last call.
+pub fn take() -> Vec<Cmd> {
+    std::mem::take(&mut *PENDING.lock().unwrap())
+}
+
+/// The UI may be losing focus because a tray icon or menu is being used.
+pub fn interacting() -> bool {
+    INTERACTING.load(Ordering::Relaxed)
+}
+
+/// The frame that saw the tray interaction has now handled focus and tray commands.
+pub fn finish_interaction() {
+    INTERACTING.store(false, Ordering::Relaxed);
+}
+
+#[cfg(not(target_os = "linux"))]
+mod desktop {
+    use std::sync::Once;
+
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+    use super::{Cmd, Now, interact, menu_song, push, tooltip, tray_image};
+
+    /// The icon and the menu items that change.
+    pub struct Icon {
+        icon: TrayIcon,
+        png: image::RgbaImage,
+        song: MenuItem,
+        play: MenuItem,
+        next: MenuItem,
+        prev: MenuItem,
+        toggle: MenuItem,
+    }
+
+    impl Icon {
+        pub fn set_shown(&self, shown: bool) {
+            self.toggle.set_text(if shown { crate::tr!("window-tray-hide") } else { crate::tr!("window-tray-show") });
+        }
+
+        pub fn set_now(&self, now: &Now) {
+            let (w, h) = self.png.dimensions();
+            match tray_icon::Icon::from_rgba(tray_image(self.png.clone(), now).into_raw(), w, h) {
+                Ok(icon) => {
+                    if let Err(e) = self.icon.set_icon(Some(icon)) {
+                        log::warn!("tray: couldn't update play/pause badge: {e}");
+                    }
+                }
+                Err(e) => log::warn!("tray: couldn't build play/pause badge: {e}"),
+            }
+            self.song.set_text(now.song.as_deref().map_or_else(|| crate::tr!("player-nothing-playing").to_owned(), menu_song));
+            self.play.set_text(if now.playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") });
+            // Nothing to play, skip or go back to.
+            for item in [&self.play, &self.next, &self.prev] {
+                item.set_enabled(now.song.is_some());
+            }
+            let _ = self.icon.set_tooltip(Some(tooltip(now.song.as_deref())));
+        }
+    }
+
+    pub fn build(png: image::RgbaImage, wake: impl Fn() + Send + Sync + Clone + 'static) -> anyhow::Result<Icon> {
+        // The handlers are process-wide and can only be set once.
+        static HANDLERS: Once = Once::new();
+        HANDLERS.call_once(|| {
+            let w = wake.clone();
+            TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+                match e {
+                    TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {
+                        push(Cmd::Click, &w);
+                    }
+                    TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. } => interact(&w),
+                    _ => {}
+                }
+            }));
+            MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.as_ref() {
+                "play" => push(Cmd::PlayPause, &wake),
+                "next" => push(Cmd::Next, &wake),
+                "prev" => push(Cmd::Prev, &wake),
+                "recognize" => push(Cmd::Recognize, &wake),
+                "toggle" => push(Cmd::Toggle, &wake),
+                "quit" => push(Cmd::Quit, &wake),
+                _ => {}
+            }));
+        });
+
+        let song = MenuItem::with_id("song", crate::tr!("player-nothing-playing"), false, None);
+        let play = MenuItem::with_id("play", crate::tr!("ui-play"), false, None);
+        let next = MenuItem::with_id("next", crate::tr!("ui-next"), false, None);
+        let prev = MenuItem::with_id("prev", crate::tr!("ui-previous"), false, None);
+        let toggle = MenuItem::with_id("toggle", crate::tr!("window-tray-show"), true, None);
+        let menu = Menu::with_items(&[
+            &song,
             &play,
             &next,
-            &previous,
+            &prev,
             &PredefinedMenuItem::separator(),
-            &open,
-            &settings,
-            &PredefinedMenuItem::separator(),
-            &quit,
-        ])
-        .ok()?;
-
-        let image = image::load_from_memory(include_bytes!("../assets/icon.png"))
-            .ok()?
-            .resize(32, 32, image::imageops::FilterType::Triangle)
-            .into_rgba8();
-        let (width, height) = image.dimensions();
-        let icon = tray_icon::Icon::from_rgba(image.into_raw(), width, height).ok()?;
-        let tray = TrayIconBuilder::new()
+            &MenuItem::with_id("recognize", crate::tr!("recognize-song"), true, None),
+            &toggle,
+            &MenuItem::with_id("quit", crate::tr!("window-quit"), true, None),
+        ])?;
+        let (w, h) = png.dimensions();
+        let icon = TrayIconBuilder::new()
+            .with_icon(tray_icon::Icon::from_rgba(png.clone().into_raw(), w, h)?)
             .with_tooltip("YTDugem")
-            .with_icon(icon)
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .build()
-            .ok()?;
+            .build()?;
+        Ok(Icon { icon, png, song, play, next, prev, toggle })
+    }
+}
 
-        let (tx, actions) = mpsc::channel();
-        let ids = [
-            (now_playing.id().clone(), TrayAction::Open),
-            (play.id().clone(), TrayAction::Toggle),
-            (next.id().clone(), TrayAction::Next),
-            (previous.id().clone(), TrayAction::Previous),
-            (open.id().clone(), TrayAction::Open),
-            (settings.id().clone(), TrayAction::Settings),
-            (quit.id().clone(), TrayAction::Quit),
-        ];
-        let menu_tx = tx.clone();
-        let menu_ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-            if let Some((_, action)) = ids.iter().find(|(id, _)| *id == event.id) {
-                let _ = menu_tx.send(*action);
-                menu_ctx.request_repaint();
+#[cfg(not(target_os = "linux"))]
+use desktop::{Icon, build};
+
+#[cfg(target_os = "linux")]
+struct LinuxTray {
+    icon: ksni::Icon,
+    png: image::RgbaImage,
+    shown: bool,
+    now: Now,
+    online: std::sync::Arc<AtomicBool>,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxTray {
+    fn new(png: image::RgbaImage, online: std::sync::Arc<AtomicBool>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let (width, height) = png.dimensions();
+        // ksni expects ARGB32 in network byte order.
+        let mut argb = Vec::with_capacity((width * height * 4) as usize);
+        for p in png.pixels() {
+            let [r, g, b, a] = p.0;
+            argb.extend_from_slice(&[a, r, g, b]);
+        }
+        Self {
+            icon: ksni::Icon { width: width as i32, height: height as i32, data: argb },
+            png,
+            shown: false,
+            now: Now::default(),
+            online,
+            wake: Box::new(wake),
+        }
+    }
+
+    fn push(&self, cmd: Cmd) {
+        push(cmd, &self.wake);
+    }
+
+    fn set_now(&mut self, now: Now) {
+        self.now = now.clone();
+        let image = tray_image(self.png.clone(), &now);
+        self.icon.data.clear();
+        for p in image.pixels() {
+            let [r, g, b, a] = p.0;
+            self.icon.data.extend_from_slice(&[a, r, g, b]);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ksni::Tray for LinuxTray {
+    fn id(&self) -> String {
+        "ytm-rs".to_owned()
+    }
+
+    fn title(&self) -> String {
+        "YTDugem".to_owned()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        vec![self.icon.clone()]
+    }
+
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip {
+            title: "YTDugem".to_owned(),
+            description: self.now.song.as_deref().map(tooltip_song).unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
+    fn watcher_online(&self) {
+        log::info!("tray: the desktop has one now");
+        self.online.store(true, Ordering::Relaxed);
+        (self.wake)();
+    }
+
+    /// True: keep the icon ready for when the tray is (back) there.
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        log::info!("tray: the desktop has none now ({reason:?})");
+        self.online.store(false, Ordering::Relaxed);
+        (self.wake)();
+        true
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.push(Cmd::Click);
+    }
+
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        use ksni::menu::*;
+        let has_song = self.now.song.is_some();
+        let song_label = self.now.song.as_deref().map_or_else(|| crate::tr!("player-nothing-playing").to_owned(), menu_song);
+        let play_label = if self.now.playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") }.to_owned();
+        let toggle_label = if self.shown { crate::tr!("window-tray-hide") } else { crate::tr!("window-tray-show") }.to_owned();
+
+        vec![
+            StandardItem {
+                label: song_label,
+                enabled: false,
+                ..Default::default()
             }
-        }));
-        let icon_ctx = ctx.clone();
-        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                let _ = tx.send(TrayAction::Open);
-                icon_ctx.request_repaint();
+            .into(),
+            StandardItem {
+                label: play_label,
+                enabled: has_song,
+                activate: Box::new(|t: &mut Self| t.push(Cmd::PlayPause)),
+                ..Default::default()
             }
-        }));
-        Some(Self {
-            icon: tray,
-            now_playing,
-            play,
-            skips: [next, previous],
-            play_icons,
-            actions,
-            shown: None,
-        })
-    }
-
-    pub fn poll(&self) -> Vec<TrayAction> {
-        self.actions.try_iter().collect()
-    }
-
-    /// Keep the menu's track line, its Play/Pause entry and the tooltip in step with playback.
-    /// With nothing loaded there is nothing to open, play or skip, so those entries grey out.
-    pub fn update(&mut self, track: Option<(&str, &str)>, playing: bool) {
-        let shown = (track.map(|(t, a)| (t.to_owned(), a.to_owned())), playing);
-        if self.shown.as_ref() == Some(&shown) {
-            return;
-        }
-        let line = track.map(|(title, artist)| match artist.trim() {
-            "" => title.to_owned(),
-            artist => format!("{title} · {artist}"),
-        });
-        let label = line
-            .as_deref()
-            .map_or("Nothing playing".into(), |l| clip(l, MENU_CHARS));
-        // `&` marks a mnemonic in a Win32 menu label.
-        self.now_playing.set_text(label.replace('&', "&&"));
-        let tooltip = line.map_or("YTDugem".into(), |l| {
-            clip(&format!("YTDugem\n{l}"), TOOLTIP_CHARS)
-        });
-        let _ = self.icon.set_tooltip(Some(tooltip));
-        let loaded = track.is_some();
-        // The player reports "not paused" before anything is loaded.
-        let playing = playing && loaded;
-        self.play.set_text(if playing { "Pause" } else { "Play" });
-        self.play
-            .set_icon(self.play_icons[usize::from(playing)].clone());
-        // Windows greys a disabled entry's icon too, so the track line stays live: it opens the app.
-        self.now_playing.set_enabled(loaded);
-        self.play.set_enabled(loaded);
-        for item in &self.skips {
-            item.set_enabled(loaded);
-        }
-        self.shown = Some(shown);
-    }
-}
-
-/// `text`, cut to `max` characters with an ellipsis when longer.
-fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let mut cut: String = text.chars().take(max - 1).collect();
-    cut.truncate(cut.trim_end().len());
-    cut.push('…');
-    cut
-}
-
-/// Menus draw dark for this whole process, as the app itself is. `SetPreferredAppMode`
-/// (`uxtheme` ordinal 135, Windows 10 1809+) is how Explorer and Windows Terminal do it; it
-/// has no named export. The app draws all its other menus itself, so only the tray menu changes.
-fn dark_menus() {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    const FORCE_DARK: i32 = 2;
-    let name: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
-    // SAFETY: `uxtheme` stays loaded for the process; ordinals 135 and 136 are
-    // `SetPreferredAppMode(i32) -> i32` and `FlushMenuThemes()` on every build that exports them.
-    unsafe {
-        let module = LoadLibraryW(name.as_ptr());
-        if module.is_null() {
-            return;
-        }
-        let ordinal = |n: usize| GetProcAddress(module, n as *const u8);
-        let (Some(set_mode), Some(flush)) = (ordinal(135), ordinal(136)) else {
-            return;
-        };
-        let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
-        let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
-        set_mode(FORCE_DARK);
-        flush();
-    }
-}
-
-/// One Phosphor glyph as a menu icon.
-fn menu_icon(font: &[u8], glyph: &str, ink: [u8; 3]) -> Option<Icon> {
-    let rgba = glyph_rgba(font, glyph.chars().next()?, ink)?;
-    Icon::from_rgba(rgba, ICON_PX.into(), ICON_PX.into()).ok()
-}
-
-/// `glyph` filled in `ink`, centred in the icon square with a pixel of margin, as straight RGBA.
-fn glyph_rgba(font: &[u8], glyph: char, [r, g, b]: [u8; 3]) -> Option<Vec<u8>> {
-    use skrifa::{
-        instance::{LocationRef, Size},
-        outline::DrawSettings,
-        MetadataProvider,
-    };
-    use vello_cpu::kurbo::{Affine, BezPath, Shape};
-
-    let font = skrifa::FontRef::new(font).ok()?;
-    let id = font.charmap().map(glyph)?;
-    let mut path = BezPath::new();
-    font.outline_glyphs()
-        .get(id)?
-        .draw(
-            DrawSettings::unhinted(Size::new(f32::from(ICON_PX)), LocationRef::default()),
-            &mut Pen(&mut path),
-        )
-        .ok()?;
-    // Font outlines grow upwards: fit the glyph's box into the square, flipped.
-    let bounds = path.bounding_box();
-    let half = f64::from(ICON_PX) / 2.0;
-    let scale = (half - 1.0) * 2.0 / bounds.width().max(bounds.height());
-    if !scale.is_finite() {
-        return None;
-    }
-    let fit = Affine::translate((half, half))
-        * Affine::scale_non_uniform(scale, -scale)
-        * Affine::translate(-bounds.center().to_vec2());
-
-    let mut ctx = vello_cpu::RenderContext::new(ICON_PX, ICON_PX);
-    ctx.set_transform(fit);
-    ctx.set_paint(vello_cpu::color::OpaqueColor::<vello_cpu::color::Srgb>::WHITE);
-    ctx.fill_path(&path);
-    let mut pixmap = vello_cpu::Pixmap::new(ICON_PX, ICON_PX);
-    ctx.render(&mut pixmap, &mut vello_cpu::Resources::new());
-    // Painted white, so alpha is the coverage.
-    Some(
-        pixmap
-            .data_as_u8_slice()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|&[.., a]| [r, g, b, a])
-            .collect(),
-    )
-}
-
-struct Pen<'a>(&'a mut vello_cpu::kurbo::BezPath);
-
-impl skrifa::outline::OutlinePen for Pen<'_> {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.0.move_to((f64::from(x), f64::from(y)));
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.0.line_to((f64::from(x), f64::from(y)));
-    }
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        self.0
-            .quad_to((f64::from(cx), f64::from(cy)), (f64::from(x), f64::from(y)));
-    }
-    fn curve_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, x: f32, y: f32) {
-        self.0.curve_to(
-            (f64::from(c0x), f64::from(c0y)),
-            (f64::from(c1x), f64::from(c1y)),
-            (f64::from(x), f64::from(y)),
-        );
-    }
-    fn close(&mut self) {
-        self.0.close_path();
-    }
-}
-
-/// Send the window to the tray. A hidden window gets no frames from eframe, which would stall
-/// auto-next and crossfades, so it is minimized instead and loses its taskbar button by becoming
-/// a tool window (Windows parks minimized windows off-screen).
-pub fn hide_window(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
-    // SAFETY: `hwnd` is this process's own top-level window, alive for the app's lifetime;
-    // these calls only change its style and show state.
-    unsafe {
-        ShowWindow(hwnd, SW_HIDE);
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-            (style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize),
-        );
-        ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
-    }
-}
-
-/// Bring the window back from the tray with its taskbar button.
-pub fn restore_window(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
-    // SAFETY: as in `hide_window`.
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if style & WS_EX_TOOLWINDOW as isize != 0 {
-            ShowWindow(hwnd, SW_HIDE);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_TOOLWINDOW as isize));
-        }
-        ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
-    }
-}
-
-/// Set when a second launch asked this app to show its window; see [`take_show_request`].
-static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The event a second launch sets to bring this app's window back. One app runs per library, so
-/// the name comes from the library path. It is hashed because event names cannot hold `\`.
-fn show_event_name(library: &std::path::Path) -> Vec<u16> {
-    let path = library.to_string_lossy().to_lowercase();
-    let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("Local\\YTDugem-show-{hash:016x}")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect()
-}
-
-/// Wait in the background for a second launch of the app with this library.
-pub fn listen_for_second_launch(library: &std::path::Path) {
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
-    let _ = std::fs::remove_file(open_files_path(library));
-    let name = show_event_name(library);
-    // SAFETY: `name` is NUL-terminated; the auto-reset event lives as long as the app.
-    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
-    if event.is_null() {
-        return;
-    }
-    let event = event as isize;
-    std::thread::spawn(move || loop {
-        // SAFETY: the handle is never closed, so it stays valid for this thread.
-        let woke = unsafe { WaitForSingleObject(event as _, INFINITE) };
-        if woke != windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
-            return;
-        }
-        SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
-    });
-}
-
-fn open_files_path(library: &std::path::Path) -> std::path::PathBuf {
-    library.with_file_name("open-files.json")
-}
-
-fn open_files_lock_path(library: &std::path::Path) -> std::path::PathBuf {
-    library.with_file_name("open-files.lock")
-}
-
-/// Serialize handoff file read/modify/remove across concurrent Windows launches.
-fn with_open_files_lock<T>(library: &std::path::Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
-    let lock_path = open_files_lock_path(library);
-    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let lock_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
-    lock_file.lock()?;
-    Ok(f())
-}
-
-fn append_open_files(
-    library: &std::path::Path,
-    open_files: &[std::path::PathBuf],
-) -> std::io::Result<()> {
-    let incoming: Vec<String> = open_files
-        .iter()
-        .filter_map(|p| p.to_str().map(str::to_owned))
-        .collect();
-    if incoming.is_empty() {
-        return Ok(());
-    }
-    with_open_files_lock(library, || -> std::io::Result<()> {
-        let path = open_files_path(library);
-        let mut all: Vec<String> = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        all.extend(incoming);
-        let tmp = library.with_file_name("open-files.json.tmp");
-        let bytes = serde_json::to_vec(&all).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
-    })?
-}
-
-/// Ask the app already running with this library to show its window. False when no app of this
-/// version is listening, for example an older one.
-#[allow(dead_code)]
-pub fn show_running(library: &std::path::Path) -> bool {
-    show_running_with_files(library, &[])
-}
-
-/// Ask the running app to show its window and open `open_files`, writing any paths to the
-/// handoff file beside `library` before signaling the Win32 event.
-pub fn show_running_with_files(
-    library: &std::path::Path,
-    open_files: &[std::path::PathBuf],
-) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
-    let name = show_event_name(library);
-    // SAFETY: `name` is NUL-terminated; the handle is closed before returning.
-    unsafe {
-        let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
-        if event.is_null() {
-            return false;
-        }
-        if !open_files.is_empty() {
-            if let Err(e) = append_open_files(library, open_files) {
-                eprintln!("YTDugem: could not forward open files: {e}");
+            .into(),
+            StandardItem {
+                label: crate::tr!("ui-next").to_owned(),
+                enabled: has_song,
+                activate: Box::new(|t: &mut Self| t.push(Cmd::Next)),
+                ..Default::default()
             }
-        }
-        // This launch came from the user, so it may hand the foreground to the running app.
-        AllowSetForegroundWindow(ASFW_ANY);
-        let set = SetEvent(event) != 0;
-        CloseHandle(event);
-        set
+            .into(),
+            StandardItem {
+                label: crate::tr!("ui-previous").to_owned(),
+                enabled: has_song,
+                activate: Box::new(|t: &mut Self| t.push(Cmd::Prev)),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: crate::tr!("recognize-song").to_owned(),
+                activate: Box::new(|t: &mut Self| t.push(Cmd::Recognize)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: toggle_label,
+                activate: Box::new(|t: &mut Self| t.push(Cmd::Toggle)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: crate::tr!("window-quit").to_owned(),
+                activate: Box::new(|t: &mut Self| t.push(Cmd::Quit)),
+                ..Default::default()
+            }
+            .into(),
+        ]
     }
-}
-
-/// Whether a second launch asked for the window since the last call.
-pub fn take_show_request() -> bool {
-    SHOW_REQUESTED.swap(false, std::sync::atomic::Ordering::Acquire)
-}
-
-/// Read and remove any file paths forwarded by a second launch beside `library`.
-pub fn take_open_files(library: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let path = open_files_path(library);
-    if !path.exists() {
-        return Vec::new();
-    }
-    with_open_files_lock(library, || {
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(_) => return Vec::new(),
-        };
-        let _ = std::fs::remove_file(&path);
-        serde_json::from_slice::<Vec<String>>(&bytes)
-            .unwrap_or_default()
-            .into_iter()
-            .map(std::path::PathBuf::from)
-            .collect()
-    })
-    .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn show_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    #[test]
+    fn tooltip_fits_windows() {
+        assert_eq!(tooltip(None), "YTDugem");
+        assert_eq!(tooltip(Some("Song — Artist")), "YTDugem\nSong — Artist");
+        // Just fits under the name and its line break: left as it is.
+        let fits = "a".repeat(127 - 8);
+        assert_eq!(tooltip(Some(&fits)), format!("YTDugem\n{fits}"));
+        assert_eq!(tooltip(Some(&"a".repeat(200))), format!("YTDugem\n{}…", "a".repeat(118)));
+        // Cut between characters, never inside one (an emoji is two UTF-16 ones).
+        let emoji = tooltip(Some(&"😀".repeat(100)));
+        assert_eq!(emoji, format!("YTDugem\n{}…", "😀".repeat(59)));
+        assert!(emoji.encode_utf16().count() <= 127);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_tray_turns_the_setting_off_only_when_it_was_just_turned_on() {
+        assert!(failed(ksni::Error::WontShow, false).downcast_ref::<Unsupported>().is_some());
+        assert!(failed(ksni::Error::WontShow, true).downcast_ref::<Unsupported>().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_icon_follows_the_desktops_tray() {
+        use ksni::Tray as _;
+        let online = std::sync::Arc::new(AtomicBool::new(true));
+        let tray = LinuxTray::new(image::RgbaImage::new(1, 1), online.clone(), || {});
+        // Stays ready for the tray to come back.
+        assert!(tray.watcher_offline(ksni::OfflineReason::No));
+        assert!(!online.load(Ordering::Relaxed));
+        tray.watcher_online();
+        assert!(online.load(Ordering::Relaxed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tooltip_has_the_name_once_and_the_song_as_written() {
+        use ksni::Tray as _;
+        let mut tray = LinuxTray::new(image::RgbaImage::new(1, 1), Default::default(), || {});
+        assert_eq!((tray.tool_tip().title.as_str(), tray.tool_tip().description.as_str()), ("YTDugem", ""));
+        tray.now.song = Some("This & That — Artist".to_owned());
+        assert_eq!(tray.tool_tip().description, "This & That — Artist");
+        tray.now.song = Some("<b>This</b> & That — Artist".to_owned());
+        assert_eq!(tray.tool_tip().description, "&lt;b&gt;This&lt;/b&gt; &amp; That — Artist");
     }
 
     #[test]
-    fn a_second_launch_reaches_the_app_with_the_same_library() {
-        let _guard = show_test_lock();
-        let _ = take_show_request();
-        let library = std::env::temp_dir().join(format!(
-            "ytdugem-show-test-{}\\library.json",
-            std::process::id()
-        ));
-        let other = library.with_file_name("other.json");
-        assert!(!show_running(&library), "nothing listens yet");
-        listen_for_second_launch(&library);
-        assert!(!show_running(&other));
-        assert!(show_running(&library));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !take_show_request() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "request never arrived"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(!take_show_request(), "one launch, one request");
-        if let Some(dir) = library.parent() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+    fn menu_song_stays_narrow() {
+        assert_eq!(menu_song("Song — Artist"), "Song — Artist");
+        let fits = "a".repeat(60);
+        assert_eq!(menu_song(&fits), fits);
+        assert_eq!(menu_song(&"a".repeat(200)), format!("{}…", "a".repeat(59)));
+        // An emoji made of several characters, and a letter with its accent apart, stay whole.
+        let family = "👨‍👩‍👧";
+        assert_eq!(menu_song(&family.repeat(100)), format!("{}…", family.repeat(59)));
+        let e = "e\u{301}";
+        assert_eq!(menu_song(&e.repeat(100)), format!("{}…", e.repeat(59)));
+        // No space left hanging before the "…".
+        assert_eq!(menu_song(&format!("{} b{}", "a".repeat(58), "c".repeat(50))), format!("{}…", "a".repeat(58)));
     }
 
     #[test]
-    fn show_running_with_files_delivers_paths_and_removes_handoff_file() {
-        let _guard = show_test_lock();
-        let _ = take_show_request();
-        let dir =
-            std::env::temp_dir().join(format!("ytdugem-open-files-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let library = dir.join("library.json");
-        let handoff = open_files_path(&library);
-        let first = std::path::PathBuf::from(r"C:\Music\01 - Track One.mp3");
-        let second = std::path::PathBuf::from(r"C:\Music\日本語 & spaces\02.flac");
+    fn state_badge_has_separate_pause_bars_and_a_pointed_play_triangle() {
+        let base = image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 120, 80, 255]));
+        let paused = state_badge(base.clone(), true);
+        let play = state_badge(base, false);
+        let white = |image: &image::RgbaImage, x, y| image.get_pixel(x, y).0 == [255, 255, 255, 255];
 
-        assert!(
-            !show_running_with_files(&library, std::slice::from_ref(&first)),
-            "no handoff file should be written when nothing listens"
-        );
-        assert!(!handoff.exists());
+        // The gap between the bars remains the dark badge at the glyph's centre.
+        assert!(!white(&paused, 24, 24));
+        assert!(white(&paused, 21, 24));
+        assert!(white(&paused, 27, 24));
 
-        listen_for_second_launch(&library);
-        let wait_for_request = || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !take_show_request() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "request never arrived"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
+        // The play glyph keeps a straight left edge and narrows only on the right.
+        assert!(white(&play, 21, 20));
+        assert!(white(&play, 21, 24));
+        assert!(!white(&play, 20, 24));
+        assert!(!white(&play, 26, 22));
+        assert_eq!(paused.dimensions(), play.dimensions());
+
+        // Both glyphs stay inside the dark disc at the tray's sizes.
+        for side in [16, 24, 32] {
+            let base = image::RgbaImage::from_pixel(side, side, image::Rgba([0, 120, 80, 255]));
+            let (centre, radius) = (side as f32 * 0.76, side as f32 * 0.235);
+            for playing in [true, false] {
+                let badge = state_badge(base.clone(), playing);
+                let mut drawn = 0;
+                for (x, y, _) in badge.enumerate_pixels().filter(|(x, y, _)| white(&badge, *x, *y)) {
+                    let (dx, dy) = (x as f32 + 0.5 - centre, y as f32 + 0.5 - centre);
+                    assert!(dx * dx + dy * dy <= radius * radius, "{side} px, playing {playing}: ({x}, {y}) is outside the disc");
+                    drawn += 1;
+                }
+                assert!(drawn > 0);
             }
-        };
-        assert!(show_running_with_files(
-            &library,
-            std::slice::from_ref(&first)
-        ));
-        wait_for_request();
-        assert!(show_running_with_files(
-            &library,
-            std::slice::from_ref(&second)
-        ));
-        wait_for_request();
-        assert!(handoff.exists());
-
-        let delivered = take_open_files(&library);
-        assert_eq!(delivered, vec![first, second]);
-        assert!(!handoff.exists(), "handoff file should be removed");
-        assert!(take_open_files(&library).is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn clip_keeps_short_text_and_ellipsizes_long_text() {
-        assert_eq!(clip("Pulang · For Revenge", 56), "Pulang · For Revenge");
-        let long = clip(&"a ".repeat(40), 10);
-        assert_eq!(long, "a a a a a…");
-    }
-
-    #[test]
-    fn every_menu_glyph_rasterizes_inside_the_square() {
-        let glyphs = [
-            (bytes::fill::FONT, regular::MUSIC_NOTES),
-            (bytes::fill::FONT, regular::PLAY),
-            (bytes::fill::FONT, regular::PAUSE),
-            (bytes::fill::FONT, regular::SKIP_FORWARD),
-            (bytes::fill::FONT, regular::SKIP_BACK),
-            (bytes::regular::FONT, regular::APP_WINDOW),
-            (bytes::regular::FONT, regular::GEAR_SIX),
-            (bytes::regular::FONT, regular::POWER),
-        ];
-        for (font, glyph) in glyphs {
-            let rgba = glyph_rgba(font, glyph.chars().next().unwrap(), INK).unwrap();
-            assert_eq!(rgba.len(), 16 * 16 * 4);
-            let covered = rgba.chunks_exact(4).filter(|px| px[3] > 128).count();
-            assert!(
-                (10..200).contains(&covered),
-                "{glyph:?} covers {covered} px"
-            );
-            // Nothing is cut off at the edge.
-            let edge = |i: usize| i % 16 == 0 || i % 16 == 15 || i < 16 || i >= 240;
-            let alpha = rgba.chunks_exact(4).map(|px| px[3]);
-            assert!(alpha.enumerate().all(|(i, a)| !edge(i) || a < 64));
         }
+    }
+
+    #[test]
+    fn tray_badge_is_hidden_without_a_loaded_song() {
+        let base = image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 120, 80, 255]));
+        assert_eq!(tray_image(base.clone(), &Now::default()), base);
+        assert_ne!(tray_image(base, &Now { song: Some("Song".to_owned()), playing: false }), image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 120, 80, 255])));
     }
 }
