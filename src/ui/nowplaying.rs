@@ -2509,12 +2509,13 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let fullscreen = app.fullscreen;
     let glass_chip = app.look().app.glass.instrumental;
     let quick_scroll = app.quick_lyric_scroll;
-    let frame = karaoke::Frame { lyrics, key, roman, trans, roman_only: app.roman_only, t, playing, now, rect, style, accent, centered, own, fullscreen, glass_chip, quick_scroll, soft: false, copy_menu: true };
+    let copy_menu = Some(karaoke::LyricToggles { trans: app.show_trans, roman: app.show_roman });
+    let frame = karaoke::Frame { lyrics, key, roman, trans, roman_only: app.roman_only, t, playing, now, rect, style, accent, centered, own, fullscreen, glass_chip, quick_scroll, soft: false, copy_menu };
     // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
     let mut view = std::mem::take(&mut app.lyric_view);
-    let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0, copied: None } } else { view.show(ui, frame) };
+    let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0, menu: karaoke::MenuOut::default() } } else { view.show(ui, frame) };
     app.lyric_view = view;
-    copied_toast(app, out.copied);
+    apply_lyric_menu(app, out.menu);
     if let Some(s) = out.seek {
         // The line's time on the player's clock: `t` above, the other way round.
         let at = s + app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
@@ -2584,7 +2585,8 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
 fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics) {
     let extras = matching_extras(app.lyrics_extras.as_ref(), id, lyrics, app.lyric_prefs.target_for(lyrics.language.as_deref()));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    let mut copied = None;
+    let toggles = karaoke::LyricToggles { trans: app.show_trans, roman: app.show_roman };
+    let mut menu = karaoke::MenuOut::default();
     egui::ScrollArea::vertical().id_salt("plain-lyrics").auto_shrink(false).show(&mut child, |ui| {
         ui.label(egui::RichText::new(crate::tr!("player-lyrics-unsynced")).font(theme::regular(13.0)).color(theme::text_faint()));
         ui.add_space(14.0);
@@ -2610,7 +2612,7 @@ fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyric
             } else {
                 ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).sense(Sense::CLICK))
             };
-            copied = karaoke::copy_menu(&resp, lyrics, i).or(copied);
+            menu = karaoke::copy_menu(&resp, lyrics, i, toggles).merge(menu);
             ui.add_space(size * 0.25);
         }
         if let Some(c) = &lyrics.unison {
@@ -2619,14 +2621,20 @@ fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyric
         }
         ui.add_space(80.0);
     });
-    copied_toast(app, copied);
+    apply_lyric_menu(app, menu);
 }
 
-fn copied_toast(app: &mut App, copied: Option<karaoke::Copied>) {
-    match copied {
+fn apply_lyric_menu(app: &mut App, menu: karaoke::MenuOut) {
+    match menu.copied {
         Some(karaoke::Copied::Line) => app.toast(crate::tr!("player-lyric-line-copied")),
         Some(karaoke::Copied::Lyrics) => app.toast(crate::tr!("player-lyrics-copied")),
         None => {}
+    }
+    if menu.toggle_trans {
+        app.show_trans = !app.show_trans;
+    }
+    if menu.toggle_roman {
+        app.show_roman = !app.show_roman;
     }
 }
 
