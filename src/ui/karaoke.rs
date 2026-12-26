@@ -1453,8 +1453,8 @@ pub struct Frame<'a> {
     pub quick_scroll: bool,
     /// The mini card's look: neighbor lines are dimmed and softly blurred, still readable.
     pub soft: bool,
-    /// A right-click on a line offers to copy it or the whole lyrics.
-    pub copy_menu: bool,
+    /// A right-click on a line offers copy actions and translation/romanization toggles.
+    pub copy_menu: Option<LyricToggles>,
 }
 
 /// Settings › Lyrics over the theme's own look.
@@ -1496,8 +1496,31 @@ pub struct Out {
     pub user_scrolling: bool,
     /// Height of the lines being sung and any next-line preview in the mini player.
     pub active_h: f32,
-    /// Something was copied from a line's right-click menu.
+    /// Actions picked from a line's right-click menu.
+    pub menu: MenuOut,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LyricToggles {
+    pub trans: bool,
+    pub roman: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MenuOut {
     pub copied: Option<Copied>,
+    pub toggle_trans: bool,
+    pub toggle_roman: bool,
+}
+
+impl MenuOut {
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            copied: self.copied.or(other.copied),
+            toggle_trans: self.toggle_trans || other.toggle_trans,
+            toggle_roman: self.toggle_roman || other.toggle_roman,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1506,10 +1529,10 @@ pub enum Copied {
     Lyrics,
 }
 
-/// A lyric line's right-click menu: copy the line, or all the lyrics, as plain text
-/// without times. A translation or romanization under the line isn't copied.
-pub fn copy_menu(resp: &egui::Response, lyrics: &Lyrics, li: usize) -> Option<Copied> {
-    let mut copied = None;
+/// A lyric line's right-click menu: copy the line or all the lyrics as plain text without
+/// times, and toggle translation and romanization.
+pub fn copy_menu(resp: &egui::Response, lyrics: &Lyrics, li: usize, toggles: LyricToggles) -> MenuOut {
+    let mut out = MenuOut::default();
     super::widgets::context_popup(resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         super::widgets::menu_body(ui, crate::preset::active().app.menu_look.min_px);
         let line = lyrics.lines.get(li).filter(|l| !l.instrumental).map(crate::lyrics::line_words).filter(|w| !w.is_empty());
@@ -1517,14 +1540,21 @@ pub fn copy_menu(resp: &egui::Response, lyrics: &Lyrics, li: usize) -> Option<Co
             && super::widgets::menu_action(ui, Some(theme::icon::COPY), crate::tr!("player-copy-lyric-line"))
         {
             ui.ctx().copy_text(line);
-            copied = Some(Copied::Line);
+            out.copied = Some(Copied::Line);
         }
         if super::widgets::menu_action(ui, Some(theme::icon::COPY), crate::tr!("player-copy-lyrics")) {
             ui.ctx().copy_text(crate::lyrics::copy_text(lyrics));
-            copied = Some(Copied::Lyrics);
+            out.copied = Some(Copied::Lyrics);
+        }
+        super::widgets::menu_divider(ui);
+        if super::widgets::menu_choice(ui, crate::tr!("settings-translation"), toggles.trans) {
+            out.toggle_trans = true;
+        }
+        if super::widgets::menu_choice(ui, crate::tr!("settings-romanization"), toggles.roman) {
+            out.toggle_roman = true;
         }
     });
-    copied
+    out
 }
 
 impl View {
@@ -1903,7 +1933,7 @@ impl View {
         let atlas = ctx.fonts(|fv| fv.font_image_size());
         let ppp = ctx.pixels_per_point();
         let mut seek = None;
-        let mut copied = None;
+        let mut menu = MenuOut::default();
         let mut menu_open = false;
         let first_active = active.first().copied().filter(|_| active_real);
         // The latest line being sung: `active` runs ahead of the song for scrolling.
@@ -2350,8 +2380,8 @@ impl View {
                 if resp.clicked() && f.lyrics.sync != Sync::None {
                     seek = Some(f.lyrics.lines[li].start as f64 / 1000.0);
                 }
-                if f.copy_menu {
-                    copied = copy_menu(&resp, f.lyrics, li).or(copied);
+                if let Some(toggles) = f.copy_menu {
+                    menu = copy_menu(&resp, f.lyrics, li, toggles).merge(menu);
                     menu_open |= egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
                 }
                 if resp.hovered() {
@@ -2372,7 +2402,7 @@ impl View {
         self.active_scratch = active;
         self.menu_open = menu_open;
         let active_h = shown.map_or(active_h, |(_, _, height, _)| height);
-        Out { seek, animating, user_scrolling: user, active_h, copied }
+        Out { seek, animating, user_scrolling: user, active_h, menu }
     }
 
     fn relayout(&mut self, ui: &mut egui::Ui, cfg: &Cfg, f: &Frame, key: u64, rect: Rect) {
@@ -2441,14 +2471,38 @@ impl View {
         let richsync = lyrics.sync == Sync::Word;
         let same_song = self.layout.as_ref().is_some_and(|l| l.blocks.len() == blocks.len() && self.states.len() == blocks.len() && l.richsync == richsync && same_lines(l, &blocks));
         if same_song {
-            // Decorations arrived (or the window resized): lines slide to their new places,
-            // and the view scrolls again to the current line, wherever that now is.
+            // Decorations arrived or were toggled (or the window resized): keep the line at
+            // the viewport's focus point anchored in place so the scroll doesn't jump, and
+            // slide neighboring lines smoothly to their new positions relative to it.
             self.last_scroll.clear();
             let old = self.layout.as_ref().unwrap();
+            let scroll_adj = if self.scroll_set && !blocks.is_empty() {
+                let focus = self.scroll_top + view_h * cfg.target_ratio;
+                let anchor = old
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        let da = (old.pad_top + a.top + a.height * 0.5 - focus).abs();
+                        let db = (old.pad_top + b.top + b.height * 0.5 - focus).abs();
+                        da.total_cmp(&db)
+                    })
+                    .map_or(0, |(i, _)| i);
+                let old_center = old.pad_top + old.blocks[anchor].top + old.blocks[anchor].height * 0.5;
+                let new_center = pad_top + blocks[anchor].top + blocks[anchor].height * 0.5;
+                let next = self.scroll_top + (new_center - old_center);
+                let new_max = (pad_top + content + pad_bottom - view_h).max(0.0);
+                let next = if f.soft || f.own.anchor.is_some() { next } else { next.clamp(0.0, new_max) };
+                let adj = next - self.scroll_top;
+                self.scroll_top = next;
+                adj
+            } else {
+                0.0
+            };
             let now = ui.input(|i| i.time);
             self.shifts.resize_with(blocks.len(), Vec::new);
             for (i, b) in blocks.iter().enumerate() {
-                let delta = (old.pad_top + old.blocks[i].top) - (pad_top + b.top);
+                let delta = (old.pad_top + old.blocks[i].top) - (pad_top + b.top) + scroll_adj;
                 if delta.abs() > 0.5 && (old.width - width).abs() < 1.0 {
                     self.shifts[i].push(Shift { start: now, delta });
                 }
@@ -4562,7 +4616,7 @@ mod tests {
             let mut animating = false;
             let mut out = ctx.run_ui(input, |ui| {
                 let n = lyrics.lines.len();
-                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t, playing, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: false };
+                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t, playing, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: None };
                 animating = view.show(ui, f).animating;
             });
             out.textures_delta.clear();
@@ -4614,7 +4668,7 @@ mod tests {
                     let mut active_h = 0.0;
                     let mut out = ctx.run_ui(input, |ui| {
                         let n = lyrics.lines.len();
-                        let f = Frame { lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: true, t, playing: true, now, rect, style, accent: Color32::RED, centered: false, own, fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: false };
+                        let f = Frame { lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: true, t, playing: true, now, rect, style, accent: Color32::RED, centered: false, own, fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: None };
                         active_h = view.show(ui, f).active_h;
                     });
                     out.textures_delta.clear();
@@ -4672,7 +4726,7 @@ mod tests {
             let mut view = View::default();
             let mut active_h = 0.0;
             let mut out = ctx.run_ui(Default::default(), |ui| {
-                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t, playing: true, now: 100.0, rect, style, accent: Color32::RED, centered: true, own, fullscreen: false, glass_chip: None, quick_scroll: false, soft: true, copy_menu: false };
+                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t, playing: true, now: 100.0, rect, style, accent: Color32::RED, centered: true, own, fullscreen: false, glass_chip: None, quick_scroll: false, soft: true, copy_menu: None };
                 active_h = view.show(ui, f).active_h;
             });
             out.textures_delta.clear();
@@ -4720,7 +4774,7 @@ mod tests {
             let mut seek = None;
             let mut out = ctx.run_ui(input, |ui| {
                 let n = lyrics.lines.len();
-                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: false };
+                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: None };
                 seek = view.show(ui, f).seek;
             });
             out.textures_delta.clear();
@@ -4772,19 +4826,19 @@ mod tests {
         let mut frame = |view: &mut View, events: Vec<Event>| {
             let input = egui::RawInput { time: Some(now), predicted_dt: 1.0 / 60.0, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
             now += 1.0 / 60.0;
-            let (mut seek, mut copied) = (None, None);
+            let (mut seek, mut menu) = (None, MenuOut::default());
             let mut out = ctx.run_ui(input, |ui| {
                 let n = lyrics.lines.len();
-                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: true };
+                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: Some(LyricToggles { trans: false, roman: true }) };
                 let out = view.show(ui, f);
-                (seek, copied) = (out.seek, out.copied);
+                (seek, menu) = (out.seek, out.menu);
             });
             out.textures_delta.clear();
             let text = out.platform_output.commands.into_iter().find_map(|c| match c {
                 egui::OutputCommand::CopyText(t) => Some(t),
                 _ => None,
             });
-            (seek, copied, text)
+            (seek, menu, text)
         };
         for _ in 0..30 {
             frame(&mut view, vec![]);
@@ -4800,17 +4854,76 @@ mod tests {
         };
         let Some(s) = press(&mut view, at, PointerButton::Primary).0 else { panic!("a click didn't seek") };
         let clicked = format!("line {}", (s / 4.0).round());
-        // The menu opens at the pointer: its first row is Copy line, the second Copy lyrics.
-        let (seek, copied, _) = press(&mut view, at, PointerButton::Secondary);
-        assert_eq!((seek, copied), (None, None), "a right-click seeks or copies by itself");
-        let (_, copied, text) = press(&mut view, at + vec2(40.0, 20.0), PointerButton::Primary);
-        assert_eq!(copied, Some(Copied::Line));
+        // The menu opens at the pointer: Copy line, Copy lyrics, divider, Translation, Romanization.
+        let (seek, menu, _) = press(&mut view, at, PointerButton::Secondary);
+        assert_eq!((seek, menu), (None, MenuOut::default()), "a right-click seeks or acts by itself");
+        let (_, menu, text) = press(&mut view, at + vec2(40.0, 20.0), PointerButton::Primary);
+        assert_eq!(menu.copied, Some(Copied::Line));
         assert_eq!(text.as_deref(), Some(clicked.as_str()));
         press(&mut view, at, PointerButton::Secondary);
-        let (_, copied, text) = press(&mut view, at + vec2(40.0, 50.0), PointerButton::Primary);
-        assert_eq!(copied, Some(Copied::Lyrics));
+        let (_, menu, text) = press(&mut view, at + vec2(40.0, 50.0), PointerButton::Primary);
+        assert_eq!(menu.copied, Some(Copied::Lyrics));
         let all = (0..30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
         assert_eq!(text.as_deref(), Some(all.as_str()));
+        press(&mut view, at, PointerButton::Secondary);
+        let (_, menu, _) = press(&mut view, at + vec2(40.0, 96.0), PointerButton::Primary);
+        assert!(menu.toggle_trans && !menu.toggle_roman, "Translation row didn't toggle: {menu:?}");
+        press(&mut view, at, PointerButton::Secondary);
+        let (_, menu, _) = press(&mut view, at + vec2(40.0, 145.0), PointerButton::Primary);
+        assert!(menu.toggle_roman && !menu.toggle_trans, "Romanization row didn't toggle: {menu:?}");
+    }
+
+    /// Toggling translations or romanizations on/off keeps the focused line anchored in
+    /// place instead of jumping up/down as the lines above it change height.
+    #[test]
+    fn toggling_decorations_keeps_the_current_line_in_place() {
+        let ctx = shot_ctx();
+        let lines: Vec<Line> = (0..30).map(|i| Line { start: i * 4000, dur: 3900, text: format!("line {i}"), ..Default::default() }).collect();
+        let lyrics = Lyrics { lines, sync: Sync::Line, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+        let style: &'static LyricStyle = Box::leak(Box::new(LyricStyle::default()));
+        let mut view = View::default();
+        let mut now = 100.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 500.0));
+        let mut step = |view: &mut View, with_trans: bool, key: u64| {
+            let input = egui::RawInput { time: Some(now), predicted_dt: 1.0 / 60.0, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+            now += 1.0 / 60.0;
+            let mut out = ctx.run_ui(input, |ui| {
+                let n = lyrics.lines.len();
+                let trans = if with_trans { vec![Some("translated line text"); n] } else { vec![None; n] };
+                let f = Frame { lyrics: &lyrics, key, roman: (0..n).map(|_| None).collect(), trans, roman_only: false, t: 60.5, playing: false, now, rect, style, accent: Color32::RED, centered: false, own: Own::default(), fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: None };
+                view.show(ui, f);
+            });
+            out.textures_delta.clear();
+            let layout = view.layout.as_ref().unwrap();
+            let b = &layout.blocks[15];
+            let mut dy = 0.0;
+            for a in &view.scrolls {
+                let p = ((now - a.start) / scroll_duration(15 - a.active as isize, a.delta)).clamp(0.0, 1.0) as f32;
+                dy += a.delta * (1.0 - SCROLL_EASE.at(p));
+            }
+            for s in &view.shifts[15] {
+                let p = ((now - s.start) / DECO_ENTRY).clamp(0.0, 1.0) as f32;
+                dy += s.delta * (1.0 - DECO_EASE.at(p));
+            }
+            layout.pad_top + b.top + b.height * 0.5 - view.scroll_top + dy
+        };
+        for _ in 0..10 {
+            step(&mut view, false, 1);
+        }
+        let before = step(&mut view, false, 1);
+        // Toggle translations ON and watch line 15 across the whole transition.
+        for frame_i in 0..45 {
+            let y = step(&mut view, true, 2);
+            assert!((y - before).abs() < 30.0, "line 15 jumped on frame {frame_i} after enabling translations: {before} -> {y}");
+        }
+        assert!(view.scrolls.is_empty(), "enabling translations triggered a scroll jump: {:?}", view.scrolls.len());
+        let with_on = step(&mut view, true, 2);
+        // Toggle translations OFF and watch line 15 stay put.
+        for frame_i in 0..45 {
+            let y = step(&mut view, false, 1);
+            assert!((y - with_on).abs() < 30.0, "line 15 jumped on frame {frame_i} after disabling translations: {with_on} -> {y}");
+        }
+        assert!(view.scrolls.is_empty(), "disabling translations triggered a scroll jump: {:?}", view.scrolls.len());
     }
 
     /// The app's fonts in a headless egui, for the pictures below.
@@ -5259,7 +5372,7 @@ mod tests {
                 now += 1.0 / 60.0;
                 let mut out = ctx.run_ui(input, |ui| {
                     let n = lyrics.lines.len();
-                    let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t, playing: true, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: false };
+                    let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], roman_only: false, t, playing: true, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), fullscreen: false, glass_chip: None, quick_scroll: false, soft: false, copy_menu: None };
                     view.show(ui, f);
                 });
                 last = out.shapes;
